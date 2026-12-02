@@ -26,6 +26,7 @@ function formatShortUtc(isoString: string | null): string {
 
 export interface StatsGridProps {
   metrics: DashboardMetrics;
+  remoteSnapshotTotal?: number;
   connectionStatus: ConnectionStatus;
   extensionBridge?: ExtensionBridgeResult | null;
   browserOnline?: boolean;
@@ -51,6 +52,7 @@ interface StatCardConfig {
 
 export function StatsGrid({
   metrics,
+  remoteSnapshotTotal,
   connectionStatus,
   extensionBridge = null,
   browserOnline = true,
@@ -247,12 +249,15 @@ export function StatsGrid({
         const remoteSnapshotsCount = resolveDashboardRemoteSnapshotCount({
           isLiveMode,
           liveWorkspaceSnapshotCount: metrics.savedSnapshotsCount,
+          liveWorkspaceTotalCount: remoteSnapshotTotal,
           extensionRemoteSnapshotCount: extTelemetry?.remoteSnapshotCount,
         });
         const totalOpeningsCount = extTelemetry?.tabHistory?.totalOpenings ?? 0;
         const pendingExtensionCount = extTelemetry
           ? computeAuthoritativeOutboxCounts(extTelemetry.outbox).totalActionableCount
-          : metrics.pendingSyncCount + metrics.failedSyncCount;
+          : isLiveMode
+            ? null
+            : metrics.pendingSyncCount + metrics.failedSyncCount;
         const effectiveSyncAt =
           extTelemetry?.sync.lastSyncAt ?? lastSyncAt ?? metrics.latestCaptureAt;
         const effectiveError =
@@ -262,7 +267,7 @@ export function StatsGrid({
           extTelemetry?.networkSyncStatus?.label ??
           (!browserOnline || connectionStatus === "offline"
             ? "Offline — saving locally"
-            : pendingExtensionCount > 0
+            : typeof pendingExtensionCount === "number" && pendingExtensionCount > 0
               ? "Online with pending changes"
               : "Online and synced");
 
@@ -278,10 +283,17 @@ export function StatsGrid({
             </div>
             <div>
               <span className="text-muted">Pending Queue</span>
-              <p className="mt-0.5 font-mono text-sm font-semibold text-warning">{pendingExtensionCount}</p>
+              <p
+                className="mt-0.5 font-mono text-sm font-semibold text-warning"
+                title={pendingExtensionCount === null ? "Connect Chrome extension to inspect active upload outbox" : undefined}
+              >
+                {pendingExtensionCount === null ? "— (Ext offline)" : pendingExtensionCount}
+              </p>
             </div>
             <div>
-              <span className="text-muted">Last Sync</span>
+              <span className="text-muted">
+                {extTelemetry ? "Extension Last Sync" : isLiveMode ? "Dashboard Refreshed" : "Last Sync"}
+              </span>
               <p className="mt-0.5 truncate font-mono text-xs font-medium text-foreground">
                 {formatShortUtc(effectiveSyncAt)}
               </p>

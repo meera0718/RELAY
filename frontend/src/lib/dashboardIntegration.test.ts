@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
   computeAuthoritativeOutboxCounts,
   DEFAULT_LOCAL_TAB_HISTORY_PREFERENCES,
+  deriveDashboardUploadQueueCounts,
   deriveTabHistoryViewState,
   describeUnavailableChromeMessaging,
   fetchExtensionTabHistory,
@@ -1140,5 +1141,176 @@ describe("Stage 29: Real Dashboard Integration (Auth, API, Extension Bridge, Tim
         env.NODE_ENV = origNodeEnv;
       }
     }
+  });
+
+  it("paginates full workspace snapshot history newest-first and reports accurate remote count", async () => {
+    const requestedUrls: string[] = [];
+    const totalSnapshots = 109;
+    const allItems = Array.from({ length: totalSnapshots }, (_, idx) => {
+      const seq = totalSnapshots - idx;
+      const iso = new Date(Date.UTC(2026, 11, 1, 0, seq, 0)).toISOString();
+      return {
+        id: `snap-${seq}`,
+        workspaceId: "ws-1",
+        sessionId: "sess-1",
+        deviceId: "dev-1",
+        deviceLabel: "Desktop",
+        name: `Checkpoint ${seq}`,
+        description: "",
+        trigger: "auto",
+        tabCount: 3,
+        formDraftCount: 0,
+        scrollPositionSaved: true,
+        checksumSha256: "a".repeat(64),
+        syncStatus: "synced",
+        capturedAt: iso,
+        createdAt: iso,
+      };
+    });
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      requestedUrls.push(url);
+      const parsed = new URL(url);
+      const limit = Number(parsed.searchParams.get("limit") ?? "100");
+      const offset = Number(parsed.searchParams.get("offset") ?? "0");
+      const slice = allItems.slice(offset, offset + limit);
+      const hasMore = offset + slice.length < allItems.length;
+      return new Response(
+        JSON.stringify({
+          data: slice,
+          sync: {
+            hasMore,
+            nextCursor: slice.at(-1)?.createdAt ?? null,
+            totalCount: totalSnapshots,
+          },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    };
+
+    const liveSession: RelayLiveAuthSession = {
+      accessToken: "token-1",
+      refreshToken: "refresh-1",
+      expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+      apiBaseUrl: "http://localhost:4000",
+      user: { id: "u-1", email: "op@relay.dev" },
+    };
+
+    const client = createRelayApiClient({
+      getSession: () => liveSession,
+      fetchFn: mockFetch,
+    });
+
+    const result = await client.listWorkspaceSnapshots("ws-1", 100, 0, {
+      maxPages: 5,
+      order: "desc",
+    });
+
+    assert.equal(requestedUrls.length, 2);
+    assert.match(requestedUrls[0] ?? "", /order=desc/);
+    assert.match(requestedUrls[0] ?? "", /limit=100/);
+    assert.match(requestedUrls[0] ?? "", /offset=0/);
+    assert.match(requestedUrls[1] ?? "", /offset=100/);
+    assert.equal(result.snapshots.length, 109);
+    assert.equal(result.snapshots[0]?.id, "snap-109");
+    assert.equal(result.totalCount, 109);
+    assert.equal(result.hasMore, false);
+
+    assert.equal(
+      resolveDashboardRemoteSnapshotCount({
+        isLiveMode: true,
+        liveWorkspaceSnapshotCount: 50,
+        liveWorkspaceTotalCount: result.totalCount,
+        extensionRemoteSnapshotCount: undefined,
+      }),
+      109,
+    );
+    assert.equal(
+      resolveDashboardRemoteSnapshotCount({
+        isLiveMode: true,
+        liveWorkspaceSnapshotCount: 109,
+        liveWorkspaceTotalCount: 109,
+        extensionRemoteSnapshotCount: 109,
+      }),
+      109,
+    );
+  });
+
+  it("decouples Live Mode browser upload queue counts from historical cloud sync activity logs", () => {
+    const legacyPendingActivities: Array<{ status: string }> = Array.from(
+      { length: 40 },
+      () => ({
+        status: "pending",
+      }),
+    );
+
+    const disconnectedLive = deriveDashboardUploadQueueCounts({
+      isLiveMode: true,
+      extensionTelemetry: null,
+      activities: legacyPendingActivities,
+    });
+    assert.equal(disconnectedLive.source, "extension_disconnected");
+    assert.equal(disconnectedLive.connected, false);
+    assert.equal(disconnectedLive.pendingCount, 0);
+    assert.equal(disconnectedLive.failedCount, 0);
+    assert.equal(disconnectedLive.syncedCount, 0);
+
+    const connectedLive = deriveDashboardUploadQueueCounts({
+      isLiveMode: true,
+      extensionTelemetry: {
+        connectionState: "cloud_target_configured",
+        cloudSyncEnabled: true,
+        extensionVersion: "0.1.0",
+        lastCaptureAt: "2026-12-01T17:07:00.000Z",
+        lastCapturedTabCount: 5,
+        lastOmittedTabCount: 0,
+        lastRedactedUrlCount: 0,
+        storageUsage: {
+          available: true,
+          snapshotCount: 109,
+          totalBytes: 120_000,
+          health: "healthy",
+          pendingUploadCount: 0,
+          failedOrPausedQueueCount: 0,
+        },
+        outbox: {
+          pendingCount: 0,
+          inFlightCount: 0,
+          retryScheduledCount: 0,
+          authPausedCount: 0,
+          deadLetterCount: 0,
+          completedCount: 109,
+        },
+        sync: {
+          lastSyncAt: "2026-12-01T17:07:00.000Z",
+          lastSyncStatus: "synced",
+          lastSyncMessage: "Synchronized cleanly.",
+        },
+        remoteSnapshotCount: 109,
+        lastSyncError: null,
+        lastInterruptionClassification: null,
+      },
+      activities: legacyPendingActivities,
+    });
+    assert.equal(connectedLive.source, "extension_outbox");
+    assert.equal(connectedLive.connected, true);
+    assert.equal(connectedLive.pendingCount, 0);
+    assert.equal(connectedLive.failedCount, 0);
+    assert.equal(connectedLive.syncedCount, 109);
+
+    const demoCounts = deriveDashboardUploadQueueCounts({
+      isLiveMode: false,
+      extensionTelemetry: null,
+      activities: [
+        { status: "pending" },
+        { status: "failed" },
+        { status: "synced" },
+      ],
+    });
+    assert.equal(demoCounts.source, "demo_activities");
+    assert.equal(demoCounts.pendingCount, 1);
+    assert.equal(demoCounts.failedCount, 1);
+    assert.equal(demoCounts.syncedCount, 1);
   });
 });

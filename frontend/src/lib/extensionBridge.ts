@@ -234,6 +234,7 @@ export function computeAuthoritativeOutboxCounts(
 export function resolveDashboardRemoteSnapshotCount(input: {
   isLiveMode: boolean;
   liveWorkspaceSnapshotCount: number;
+  liveWorkspaceTotalCount?: number | null;
   extensionRemoteSnapshotCount?: number | null;
 }): number {
   const extCount =
@@ -244,12 +245,67 @@ export function resolveDashboardRemoteSnapshotCount(input: {
       : 0;
 
   if (input.isLiveMode) {
-    return input.liveWorkspaceSnapshotCount > 0
-      ? input.liveWorkspaceSnapshotCount
-      : extCount;
+    const totalCount =
+      typeof input.liveWorkspaceTotalCount === "number" &&
+      Number.isFinite(input.liveWorkspaceTotalCount) &&
+      input.liveWorkspaceTotalCount > 0
+        ? Math.trunc(input.liveWorkspaceTotalCount)
+        : 0;
+    const liveMax = Math.max(totalCount, input.liveWorkspaceSnapshotCount);
+    return liveMax > 0 ? Math.max(liveMax, extCount) : extCount;
   }
 
   return extCount;
+}
+
+export interface DashboardUploadQueueCounts {
+  source: "extension_outbox" | "extension_disconnected" | "demo_activities";
+  connected: boolean;
+  pendingCount: number;
+  failedCount: number;
+  syncedCount: number;
+}
+
+export function deriveDashboardUploadQueueCounts(input: {
+  isLiveMode: boolean;
+  extensionTelemetry?: ExtensionRuntimeTelemetry | null;
+  activities: ReadonlyArray<{ status: string }>;
+}): DashboardUploadQueueCounts {
+  if (input.extensionTelemetry) {
+    const outbox = computeAuthoritativeOutboxCounts(input.extensionTelemetry.outbox);
+    return {
+      source: "extension_outbox",
+      connected: true,
+      pendingCount: outbox.activePendingCount,
+      failedCount: outbox.pausedOrFailedCount,
+      syncedCount: outbox.completedCount,
+    };
+  }
+
+  const syncedFromActivities = input.activities.filter(
+    (a) => a.status === "synced",
+  ).length;
+
+  if (input.isLiveMode) {
+    // Cloud sync_activities rows are historical log records, not active browser outbox uploads.
+    return {
+      source: "extension_disconnected",
+      connected: false,
+      pendingCount: 0,
+      failedCount: 0,
+      syncedCount: syncedFromActivities,
+    };
+  }
+
+  return {
+    source: "demo_activities",
+    connected: false,
+    pendingCount: input.activities.filter(
+      (a) => a.status === "pending" || a.status === "syncing",
+    ).length,
+    failedCount: input.activities.filter((a) => a.status === "failed").length,
+    syncedCount: syncedFromActivities,
+  };
 }
 
 function resolveChromeRuntime(

@@ -325,21 +325,52 @@ export function createRelayApiClient(options: {
 
     async listWorkspaceSnapshots(
       workspaceId: string,
-      limit = 50,
+      limit = 100,
       offset = 0,
+      options?: { maxPages?: number; order?: "asc" | "desc" },
     ): Promise<{
       snapshots: Snapshot[];
       rawItems: LiveSyncSnapshotItem[];
       hasMore: boolean;
+      totalCount: number;
     }> {
-      const res = await requestJson<{
-        data: LiveSyncSnapshotItem[];
-        sync: { hasMore: boolean };
-      }>(
-        `/api/v1/sync/snapshots?workspaceId=${encodeURIComponent(workspaceId)}&limit=${limit}&offset=${offset}`,
-      );
+      const pageSize = Math.min(100, Math.max(1, Math.trunc(limit)));
+      const maxPages = Math.max(1, Math.min(10, options?.maxPages ?? 5));
+      const order = options?.order ?? "desc";
 
-      const snapshots: Snapshot[] = res.data.map((row) => ({
+      const seenIds = new Set<string>();
+      const rawItems: LiveSyncSnapshotItem[] = [];
+      let currentOffset = Math.max(0, Math.trunc(offset));
+      let hasMore = false;
+      let reportedTotal: number | null = null;
+
+      for (let page = 0; page < maxPages; page += 1) {
+        const res = await requestJson<{
+          data: LiveSyncSnapshotItem[];
+          sync: { hasMore: boolean; totalCount?: number };
+        }>(
+          `/api/v1/sync/snapshots?workspaceId=${encodeURIComponent(workspaceId)}&limit=${pageSize}&offset=${currentOffset}&order=${order}`,
+        );
+
+        if (typeof res.sync?.totalCount === "number" && Number.isFinite(res.sync.totalCount)) {
+          reportedTotal = res.sync.totalCount;
+        }
+
+        for (const item of res.data) {
+          if (!seenIds.has(item.id)) {
+            seenIds.add(item.id);
+            rawItems.push(item);
+          }
+        }
+
+        hasMore = Boolean(res.sync?.hasMore) && res.data.length >= pageSize;
+        if (!hasMore || res.data.length === 0) {
+          break;
+        }
+        currentOffset += res.data.length;
+      }
+
+      const snapshots: Snapshot[] = rawItems.map((row) => ({
         id: row.id,
         workspaceId: row.workspaceId,
         sessionId: row.sessionId,
@@ -359,7 +390,12 @@ export function createRelayApiClient(options: {
         browserLabel: "Chrome",
       }));
 
-      return { snapshots, rawItems: res.data, hasMore: Boolean(res.sync?.hasMore) };
+      const totalCount =
+        reportedTotal !== null
+          ? Math.max(reportedTotal, snapshots.length)
+          : snapshots.length;
+
+      return { snapshots, rawItems, hasMore, totalCount };
     },
 
     async getSnapshotPayload(snapshotId: string): Promise<LiveSnapshotPayloadDto> {

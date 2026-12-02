@@ -5,6 +5,7 @@ import type {
   SnapshotInsert,
   SnapshotRow,
   SnapshotTrigger,
+  SyncStatus,
 } from "../types.js";
 import {
   assertNonEmptyId,
@@ -38,6 +39,7 @@ export interface CreateSnapshotInput {
   sizeBytes: number;
   checksumSha256: string;
   storageObjectKey?: string | null;
+  syncStatus?: SyncStatus;
   idempotencyKey: string;
 }
 
@@ -256,7 +258,7 @@ export function createSnapshotRepository(
         name: input.name,
         description: input.description,
         status: "available",
-        sync_status: "pending",
+        sync_status: input.syncStatus ?? "pending",
         trigger: input.trigger,
         tab_count: input.tabCount,
         preserved_tabs: input.preservedTabs,

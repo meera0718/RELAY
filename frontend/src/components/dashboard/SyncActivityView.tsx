@@ -14,7 +14,7 @@ import {
   XCircle,
 } from "lucide-react";
 import {
-  computeAuthoritativeOutboxCounts,
+  deriveDashboardUploadQueueCounts,
   resolveDashboardRemoteSnapshotCount,
   type ExtensionBridgeResult,
 } from "@/lib/extensionBridge";
@@ -63,6 +63,7 @@ export interface SyncActivityViewProps {
   isLiveMode?: boolean;
   networkStatusLabel?: string;
   lastSyncError?: string | null;
+  remoteSnapshotTotal?: number;
   devices?: LiveDeviceDto[];
   extensionBridge?: ExtensionBridgeResult | null;
   globalSearchQuery?: string;
@@ -87,6 +88,7 @@ export function SyncActivityView({
   isLiveMode = false,
   networkStatusLabel,
   lastSyncError = null,
+  remoteSnapshotTotal,
   devices = [],
   extensionBridge = null,
   globalSearchQuery = "",
@@ -106,20 +108,17 @@ export function SyncActivityView({
   const sessionsById = new Map(sessions.map((s) => [s.id, s]));
   const snapshotsById = new Map(snapshots.map((s) => [s.id, s]));
 
-  const extOutboxCounts = extensionBridge?.connected
-    ? computeAuthoritativeOutboxCounts(extensionBridge.telemetry.outbox)
-    : null;
-  const syncedCount = extOutboxCounts
-    ? extOutboxCounts.completedCount
-    : activities.filter((a) => a.status === "synced").length;
-  const pendingCount = extOutboxCounts
-    ? extOutboxCounts.activePendingCount
-    : activities.filter(
-        (a) => a.status === "pending" || a.status === "syncing",
-      ).length;
-  const failedCount = extOutboxCounts
-    ? extOutboxCounts.pausedOrFailedCount
-    : activities.filter((a) => a.status === "failed").length;
+  const queueCounts = deriveDashboardUploadQueueCounts({
+    isLiveMode,
+    extensionTelemetry: extensionBridge?.connected
+      ? extensionBridge.telemetry
+      : null,
+    activities,
+  });
+  const syncedCount = queueCounts.syncedCount;
+  const pendingCount = queueCounts.pendingCount;
+  const failedCount = queueCounts.failedCount;
+  const queueUnavailable = queueCounts.source === "extension_disconnected";
 
   const combinedQuery = (localSearch || globalSearchQuery).trim().toLowerCase();
 
@@ -361,6 +360,7 @@ export function SyncActivityView({
             {resolveDashboardRemoteSnapshotCount({
               isLiveMode,
               liveWorkspaceSnapshotCount: snapshots.length,
+              liveWorkspaceTotalCount: remoteSnapshotTotal,
               extensionRemoteSnapshotCount:
                 extensionBridge.telemetry.remoteSnapshotCount,
             })}{" "}
@@ -395,11 +395,14 @@ export function SyncActivityView({
         <div className="rounded-xl border border-border bg-surface p-4 shadow-card">
           <div className="flex items-center gap-1.5 text-xs text-muted">
             <Clock size={13} aria-hidden="true" className="text-warning" />
-            <span>Pending Queue</span>
+            <span>Pending Upload Queue</span>
           </div>
           <p className="mt-1.5 font-mono text-2xl font-semibold tabular-nums text-warning">
-            {pendingCount}
+            {queueUnavailable ? "—" : pendingCount}
           </p>
+          {queueUnavailable ? (
+            <span className="text-[11px] text-muted">Connect Chrome extension</span>
+          ) : null}
         </div>
         <div className="rounded-xl border border-border bg-surface p-4 shadow-card">
           <div className="flex items-center gap-1.5 text-xs text-muted">

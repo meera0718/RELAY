@@ -583,6 +583,7 @@ export async function registerSnapshotRoutes(
           sizeBytes: deterministicPayload.sizeBytes,
           checksumSha256: deterministicPayload.checksumSha256,
           storageObjectKey: deterministicPayload.storageObjectKey,
+          syncStatus: "synced",
           idempotencyKey,
         });
 
@@ -636,7 +637,7 @@ export async function registerSnapshotRoutes(
               category: "capture",
               title: `Snapshot "${body.name}" preserved`,
               description: `${normalizedTabs.length} tabs synced (${body.trigger})`,
-              status: "pending",
+              status: "synced",
               payloadBytes: deterministicPayload.sizeBytes,
               idempotencyKey: `act-${idempotencyKey}`.slice(0, 128),
             });

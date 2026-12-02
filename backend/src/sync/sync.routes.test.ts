@@ -194,6 +194,9 @@ function createSyncDatabaseFactory() {
       const filters: Array<{ op: "eq" | "gt"; col: string; val: unknown }> = [];
       let limitVal: number | undefined;
       let rangeVal: [number, number] | undefined;
+      const orders: Array<{ col: string; ascending: boolean }> = [];
+      let selectCountExact = false;
+      let selectHead = false;
 
       const filterRows = <T extends Record<string, unknown>>(rows: T[]): T[] => {
         let out = [...rows];
@@ -257,6 +260,21 @@ function createSyncDatabaseFactory() {
         }
         if (table === "snapshots") {
           let rows = filterRows(snapshots.filter((s) => s.user_id === callerId));
+          if (selectCountExact && selectHead) {
+            return { data: null, count: rows.length, error: null };
+          }
+          if (orders.length > 0) {
+            rows = [...rows].sort((a, b) => {
+              for (const ord of orders) {
+                const av = String((a as unknown as Record<string, unknown>)[ord.col] ?? "");
+                const bv = String((b as unknown as Record<string, unknown>)[ord.col] ?? "");
+                if (av === bv) continue;
+                const cmp = av < bv ? -1 : 1;
+                return ord.ascending ? cmp : -cmp;
+              }
+              return 0;
+            });
+          }
           if (rangeVal) rows = rows.slice(rangeVal[0], rangeVal[1] + 1);
           else if (limitVal !== undefined) rows = rows.slice(0, limitVal);
           return { data: rows, error: null };
@@ -318,7 +336,13 @@ function createSyncDatabaseFactory() {
       };
 
       const builder = {
-        select() {
+        select(_columns?: string, opts?: { count?: "exact"; head?: boolean }) {
+          if (opts?.count === "exact") {
+            selectCountExact = true;
+          }
+          if (opts?.head) {
+            selectHead = true;
+          }
           return builder;
         },
         insert(p: Record<string, unknown>) {
@@ -339,7 +363,8 @@ function createSyncDatabaseFactory() {
           filters.push({ op: "gt", col, val });
           return builder;
         },
-        order() {
+        order(col: string, opts?: { ascending?: boolean }) {
+          orders.push({ col, ascending: opts?.ascending ?? true });
           return builder;
         },
         limit(n: number) {
@@ -420,7 +445,18 @@ describe("Stage 24/25/26 Sync Bootstrap, Incremental Snapshot Feed & Conflicts A
     expect(page1.statusCode).toBe(200);
     expect(page1.json()).toMatchObject({
       data: [{ id: SNAP_1, deviceLabel: "Laptop A" }],
-      sync: { hasMore: true, nextCursor: "2026-11-30T10:00:00.000Z" },
+      sync: { hasMore: true, nextCursor: "2026-11-30T10:00:00.000Z", totalCount: 2 },
+    });
+
+    const descPage1 = await app.inject({
+      method: "GET",
+      url: "/api/v1/sync/snapshots?order=desc&limit=1&offset=0",
+      headers: { authorization: "Bearer token-a" },
+    });
+    expect(descPage1.statusCode).toBe(200);
+    expect(descPage1.json()).toMatchObject({
+      data: [{ id: SNAP_2, deviceLabel: "Desktop B" }],
+      sync: { hasMore: true, totalCount: 2 },
     });
 
     const incremental = await app.inject({

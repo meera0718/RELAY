@@ -46,7 +46,7 @@ export interface CreateSyncActivityInput {
   category: ActivityEventCategory;
   title: string;
   description?: string;
-  status?: Exclude<SyncStatus, "synced">;
+  status?: SyncStatus;
   sessionId?: string | null;
   snapshotId?: string | null;
   payloadBytes?: number | null;

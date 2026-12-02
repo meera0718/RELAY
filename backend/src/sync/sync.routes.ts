@@ -44,6 +44,7 @@ const syncSnapshotsQuerySchema = z.strictObject({
     .optional(),
   limit: limitQuerySchema.optional().default(DEFAULT_LIMIT),
   offset: offsetQuerySchema.optional().default(0),
+  order: z.enum(["asc", "desc"]).optional().default("asc"),
 });
 
 const bootstrapBodySchema = z.strictObject({
@@ -277,7 +278,7 @@ export async function registerSyncRoutes(
       const conflictRepo = createConflictRepository(client);
       const deviceRepo = createDeviceRepository(client);
 
-      const [rows, devices] = await Promise.all([
+      const [rows, totalCount, devices] = await Promise.all([
         conflictRepo.listSnapshotsForSync({
           userId: authUser.id,
           workspaceId: query.workspaceId,
@@ -285,6 +286,13 @@ export async function registerSyncRoutes(
           createdAfter: query.cursor,
           limit: query.limit + 1,
           offset: query.offset,
+          order: query.order,
+        }),
+        conflictRepo.countSnapshotsForSync({
+          userId: authUser.id,
+          workspaceId: query.workspaceId,
+          deviceId: query.deviceId,
+          createdAfter: query.cursor,
         }),
         deviceRepo.listDevicesByUser(authUser.id, { limit: 100 }),
       ]);
@@ -325,6 +333,7 @@ export async function registerSyncRoutes(
           hasMore,
           limit: query.limit,
           offset: query.offset,
+          ...(totalCount !== null ? { totalCount } : {}),
         },
       });
     },

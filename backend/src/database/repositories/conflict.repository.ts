@@ -17,6 +17,7 @@ export interface SnapshotSyncListOptions extends ListOptions {
   deviceId?: string;
   createdAfter?: string;
   offset?: number;
+  order?: "asc" | "desc";
 }
 
 export interface ConflictListOptions extends ListOptions {
@@ -70,6 +71,12 @@ export interface ConflictRepository {
   createOrDeduplicateConflict(input: CreateConflictInput): Promise<CreateConflictResult>;
   resolveConflict(input: ResolveConflictInput): Promise<ResolveConflictResult>;
   listSnapshotsForSync(options: SnapshotSyncListOptions): Promise<SnapshotRow[]>;
+  countSnapshotsForSync(
+    options: Pick<
+      SnapshotSyncListOptions,
+      "userId" | "workspaceId" | "deviceId" | "createdAfter"
+    >,
+  ): Promise<number | null>;
 }
 
 export function createConflictRepository(client: RelaySupabaseClient): ConflictRepository {
@@ -307,6 +314,7 @@ export function createConflictRepository(client: RelaySupabaseClient): ConflictR
       const normalizedUserId = assertNonEmptyId(options.userId, "userId");
       const limit = clampLimit(options.limit);
       const offset = options.offset;
+      const ascending = options.order !== "desc";
       try {
         let query = client
           .from("snapshots")
@@ -323,11 +331,11 @@ export function createConflictRepository(client: RelaySupabaseClient): ConflictR
           query = query.gt("created_at", options.createdAfter);
         }
 
-        const ordered = query.order("created_at", { ascending: true });
+        const ordered = query.order("created_at", { ascending });
         const { data, error } =
           offset !== undefined
-            ? await ordered.order("id", { ascending: true }).range(offset, offset + limit - 1)
-            : await ordered.order("id", { ascending: true }).limit(limit);
+            ? await ordered.order("id", { ascending }).range(offset, offset + limit - 1)
+            : await ordered.order("id", { ascending }).limit(limit);
 
         if (error) {
           throw mapSupabaseDatabaseError(error, "listing sync snapshots");
@@ -335,6 +343,39 @@ export function createConflictRepository(client: RelaySupabaseClient): ConflictR
         return data ?? [];
       } catch (err) {
         throw mapSupabaseDatabaseError(err, "listing sync snapshots");
+      }
+    },
+
+    async countSnapshotsForSync(
+      options: Pick<
+        SnapshotSyncListOptions,
+        "userId" | "workspaceId" | "deviceId" | "createdAfter"
+      >,
+    ): Promise<number | null> {
+      const normalizedUserId = assertNonEmptyId(options.userId, "userId");
+      try {
+        let query = client
+          .from("snapshots")
+          .select("id", { count: "exact", head: true })
+          .eq("user_id", normalizedUserId);
+
+        if (options.workspaceId !== undefined) {
+          query = query.eq("workspace_id", assertNonEmptyId(options.workspaceId, "workspaceId"));
+        }
+        if (options.deviceId !== undefined) {
+          query = query.eq("device_id", assertNonEmptyId(options.deviceId, "deviceId"));
+        }
+        if (options.createdAfter !== undefined) {
+          query = query.gt("created_at", options.createdAfter);
+        }
+
+        const { count, error } = await query;
+        if (error) {
+          return null;
+        }
+        return typeof count === "number" && Number.isFinite(count) ? count : null;
+      } catch {
+        return null;
       }
     },
   };

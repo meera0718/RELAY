@@ -68,11 +68,13 @@ export function createSyncActivityRepository(
       }
 
       const requestedStatus: string = input.status ?? "pending";
-      if (requestedStatus === "synced") {
+      const hasSnapshotRef =
+        typeof input.snapshotId === "string" && input.snapshotId.trim().length > 0;
+      if (requestedStatus === "synced" && !hasSnapshotRef) {
         throw new DatabaseError({
           code: "INVALID_OPERATION",
           message:
-            "Authenticated clients cannot create sync activities with status 'synced'",
+            "Authenticated clients cannot create sync activities with status 'synced' without a snapshotId",
           statusCode: 400,
         });
       }

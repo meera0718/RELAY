@@ -18,9 +18,9 @@ import { compareCanonicalSnapshots } from "../../../../features/time-travel-reco
 import { analyzeRecoveryIntelligence } from "../../../../features/time-travel-recovery/intelligence";
 import type { PersistedSnapshotRecord } from "../../../../features/local-persistence/types.js";
 import {
-  computeAuthoritativeOutboxCounts,
   DEFAULT_EXTENSION_BRIDGE_TIMEOUT_MS,
   DEFAULT_LOCAL_TAB_HISTORY_PREFERENCES,
+  deriveDashboardUploadQueueCounts,
   loadLocalTabHistoryPreferences,
   probeRelayExtension,
   saveLocalTabHistoryPreferences,
@@ -659,6 +659,7 @@ export function DashboardShell({
   const [liveActiveWorkspaceId, setLiveActiveWorkspaceId] = useState<string>("");
   const [liveSessions, setLiveSessions] = useState<Session[]>([]);
   const [liveSnapshots, setLiveSnapshots] = useState<Snapshot[]>([]);
+  const [liveRemoteSnapshotTotal, setLiveRemoteSnapshotTotal] = useState<number>(0);
   const [liveRecoveryPoints, setLiveRecoveryPoints] = useState<RecoveryPoint[]>([]);
   const [liveActivities, setLiveActivities] = useState<SyncActivity[]>([]);
   const [liveDevices, setLiveDevices] = useState<LiveDeviceDto[]>([]);
@@ -897,7 +898,10 @@ export function DashboardShell({
             prefsRes,
           ] = await Promise.all([
             client.listSessions(chosenWorkspace.id),
-            client.listWorkspaceSnapshots(chosenWorkspace.id, 50, 0),
+            client.listWorkspaceSnapshots(chosenWorkspace.id, 100, 0, {
+              maxPages: 5,
+              order: "desc",
+            }),
             client.listRecoveryPoints(chosenWorkspace.id),
             client.listSyncActivities(chosenWorkspace.id).catch(() => null),
             client.listDevices().catch(() => null),
@@ -914,6 +918,9 @@ export function DashboardShell({
             haveSameSerializedState(prev, snapRes.snapshots)
               ? prev
               : snapRes.snapshots,
+          );
+          setLiveRemoteSnapshotTotal((prev) =>
+            prev === snapRes.totalCount ? prev : snapRes.totalCount,
           );
           setLiveRecoveryPoints((prev) =>
             haveSameSerializedState(prev, rpRes) ? prev : rpRes,
@@ -1293,17 +1300,15 @@ export function DashboardShell({
       (s) => s.status === "interrupted",
     ).length;
     const savedSnapshotsCount = workspaceSnapshots.length;
-    const extOutbox = extensionBridge?.connected
-      ? computeAuthoritativeOutboxCounts(extensionBridge.telemetry.outbox)
-      : null;
-    const pendingSyncCount = extOutbox
-      ? extOutbox.activePendingCount
-      : workspaceActivities.filter(
-        (a) => a.status === "pending" || a.status === "syncing",
-      ).length;
-    const failedSyncCount = extOutbox
-      ? extOutbox.pausedOrFailedCount
-      : workspaceActivities.filter((a) => a.status === "failed").length;
+    const queueCounts = deriveDashboardUploadQueueCounts({
+      isLiveMode,
+      extensionTelemetry: extensionBridge?.connected
+        ? extensionBridge.telemetry
+        : null,
+      activities: workspaceActivities,
+    });
+    const pendingSyncCount = queueCounts.pendingCount;
+    const failedSyncCount = queueCounts.failedCount;
 
     const avgSessionReadiness =
       workspaceSessions.length > 0
@@ -1334,7 +1339,7 @@ export function DashboardShell({
       recoveryHealthPercent,
       latestCaptureAt,
     };
-  }, [workspaceSessions, workspaceSnapshots, workspaceActivities, extensionBridge]);
+  }, [workspaceSessions, workspaceSnapshots, workspaceActivities, extensionBridge, isLiveMode]);
 
   // Overview-scoped global search filtering (dedicated views combine globalSearchQuery + local filters themselves)
   const overviewFilteredActivities = useMemo(() => {
@@ -2032,6 +2037,7 @@ export function DashboardShell({
     initialUserLoadedRef.current = null;
     setLiveSession(null);
     setLivePreferences(null);
+    setLiveRemoteSnapshotTotal(0);
     setLiveLastSyncedAt(null);
     setRuntimeMode("demo");
     setLiveError(null);
@@ -2111,6 +2117,7 @@ export function DashboardShell({
 
             <StatsGrid
               metrics={metrics}
+              remoteSnapshotTotal={isLiveMode ? liveRemoteSnapshotTotal : undefined}
               connectionStatus={!browserOnline ? "offline" : isLiveMode && liveError ? "offline" : state.connectionStatus}
               extensionBridge={extensionBridge}
               browserOnline={browserOnline}
@@ -2289,6 +2296,7 @@ export function DashboardShell({
             activities={workspaceActivities}
             sessions={workspaceSessions}
             snapshots={workspaceSnapshots}
+            remoteSnapshotTotal={isLiveMode ? liveRemoteSnapshotTotal : undefined}
             connectionStatus={!browserOnline || (isLiveMode && liveError) ? "offline" : state.connectionStatus}
             lastSyncAt={isLiveMode ? liveLastSyncedAt : state.lastSyncAt}
             isSyncing={isSyncing || liveLoading}
@@ -2443,7 +2451,7 @@ export function DashboardShell({
                   <span>
                     Live Supabase · {activeUser.email}
                     {realtimeTransport === "supabase_ws" ? " (Realtime WS)" : realtimeTransport === "polling_fallback" ? " (Polling)" : ""}
-                    {liveLastSyncedAt ? ` · LAST SYNCED ${liveLastSyncedAt.slice(11, 19)} UTC` : ""}
+                    {liveLastSyncedAt ? ` · REFRESHED ${liveLastSyncedAt.slice(11, 19)} UTC` : ""}
                     {liveLoading ? " · Initializing..." : isManualRefreshing ? " · Refreshing..." : ""}
                     {liveError ? ` · Error: ${liveError}` : ""}
                   </span>

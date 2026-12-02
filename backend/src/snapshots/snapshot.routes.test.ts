@@ -40,7 +40,7 @@ const testConfig: AppConfig = {
 interface RecordedOp {
   token: string;
   table: string;
-  action: "select" | "insert";
+  action: "select" | "insert" | "update";
   payload?: unknown;
   filters: Array<[string, unknown]>;
   rangeArgs?: [number, number];
@@ -166,6 +166,11 @@ function createTestFactory(
         },
         insert(payload: unknown) {
           op.action = "insert";
+          op.payload = payload;
+          return builder;
+        },
+        update(payload: unknown) {
+          op.action = "update";
           op.payload = payload;
           return builder;
         },
@@ -378,7 +383,7 @@ describe("Stage 15 + 15.1 + 16: Snapshot capture, privacy, and private storage A
       userId: USER_ALPHA_ID,
       deviceId: DEVICE_ID_1,
       status: "available",
-      syncStatus: "pending",
+      syncStatus: "synced",
       tabCount: 1,
       preservedTabs: [],
       formDraftCount: 1,
@@ -407,10 +412,21 @@ describe("Stage 15 + 15.1 + 16: Snapshot capture, privacy, and private storage A
       user_id: USER_ALPHA_ID,
       device_id: DEVICE_ID_1,
       status: "available",
-      sync_status: "pending",
+      sync_status: "synced",
       preserved_tabs: [],
       storage_object_key: expectedKey,
       idempotency_key: "idem-snap-create-01",
+    });
+
+    const activityInsertOp = operations.find(
+      (o) => o.table === "sync_activities" && o.action === "insert",
+    );
+    expect(activityInsertOp?.payload).toMatchObject({
+      workspace_id: WORKSPACE_ID_1,
+      session_id: SESSION_ID_1,
+      snapshot_id: createdBody.data.id,
+      category: "capture",
+      status: "synced",
     });
 
     // Retrieve stored payload through backend-mediated integrity-verified endpoint
