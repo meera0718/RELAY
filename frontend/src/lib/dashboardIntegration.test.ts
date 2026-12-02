@@ -948,14 +948,23 @@ describe("Stage 29: Real Dashboard Integration (Auth, API, Extension Bridge, Tim
     assert.equal(sConnectedPopulated.hasVerifiedSummary, true);
     assert.equal(sConnectedPopulated.summary?.totalOpenings, 5);
 
-    // Unavailable Chrome external messaging diagnostics distinguish 127.0.0.1 origin, Edge browser, and Chrome reload/profile/Incognito.
+    // Unavailable Chrome external messaging diagnostics recognize both Vercel and localhost:3000 while flagging 127.0.0.1 origin, Edge browser, and Chrome reload/profile/Incognito.
     const wrongOriginMsg = describeUnavailableChromeMessaging({
       origin: "http://127.0.0.1:3000",
       userAgent: "Chrome/132.0.0.0",
       hasWindowChrome: true,
     });
     assert.match(wrongOriginMsg, /http:\/\/127\.0\.0\.1:3000/);
+    assert.match(wrongOriginMsg, /https:\/\/relay-zh6r\.vercel\.app/);
     assert.match(wrongOriginMsg, /http:\/\/localhost:3000/);
+
+    const vercelChromeMsg = describeUnavailableChromeMessaging({
+      origin: "https://relay-zh6r.vercel.app",
+      userAgent: "Mozilla/5.0 Chrome/132.0.0.0 Safari/537.36",
+      hasWindowChrome: true,
+    });
+    assert.doesNotMatch(vercelChromeMsg, /only authorizes/);
+    assert.match(vercelChromeMsg, /chrome:\/\/extensions/i);
 
     const edgeMsg = describeUnavailableChromeMessaging({
       origin: "http://localhost:3000",

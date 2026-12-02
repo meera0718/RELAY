@@ -273,6 +273,11 @@ function resolveOnlineFlag(explicitOnline?: boolean): boolean {
   return true;
 }
 
+export const AUTHORIZED_DASHBOARD_ORIGINS = new Set<string>([
+  "http://localhost:3000",
+  "https://relay-zh6r.vercel.app",
+]);
+
 export function classifyChromeRuntimeError(
   rawMessage: string | undefined,
   options?: { errorCode?: string; isOnline?: boolean },
@@ -290,7 +295,7 @@ export function classifyChromeRuntimeError(
     return {
       reason: "permission_denied",
       message:
-        "Extension blocked external connection from this page. Verify the dashboard URL is http://localhost:3000 and reload the unpacked RELAY extension in chrome://extensions.",
+        "Extension blocked external connection from this page. Verify the dashboard URL is https://relay-zh6r.vercel.app or http://localhost:3000 and reload the RELAY extension in chrome://extensions.",
     };
   }
 
@@ -365,16 +370,16 @@ export function describeUnavailableChromeMessaging(
       typeof (window as unknown as { chrome?: unknown }).chrome === "object" &&
       (window as unknown as { chrome?: unknown }).chrome !== null);
 
-  if (origin && origin !== "http://localhost:3000") {
-    return `Dashboard opened at ${origin}, but extension externally_connectable only authorizes http://localhost:3000. Open http://localhost:3000 in Google Chrome and reload the tab.`;
+  if (origin && !AUTHORIZED_DASHBOARD_ORIGINS.has(origin)) {
+    return `Dashboard opened at ${origin}, but extension externally_connectable only authorizes https://relay-zh6r.vercel.app and http://localhost:3000. Open an authorized dashboard URL in Google Chrome and reload the tab.`;
   }
 
   if (/Edg\//i.test(ua)) {
-    return "Chrome external messaging is unavailable because this tab is open in Microsoft Edge (or without RELAY installed in this browser). Open http://localhost:3000 in the Chrome profile where RELAY is loaded.";
+    return "Chrome external messaging is unavailable because this tab is open in Microsoft Edge (or without RELAY installed in this browser). Open the dashboard in the Chrome profile where RELAY is loaded.";
   }
 
   if (hasWindowChrome) {
-    return "Chrome did not expose external messaging on http://localhost:3000 yet. Ensure RELAY is enabled in this Chrome profile (not Incognito unless allowed), click Reload on chrome://extensions, then hard-refresh this tab.";
+    return `Chrome did not expose external messaging on ${origin || "this dashboard"} yet. Ensure RELAY is enabled in this Chrome profile (not Incognito unless allowed), click Reload on chrome://extensions, then hard-refresh this tab.`;
   }
 
   return "Chrome external extension messaging is unavailable in this browser session. Manage local tabs directly inside the RELAY popup.";

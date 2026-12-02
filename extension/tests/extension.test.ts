@@ -1,7 +1,11 @@
 import { describe, expect, it } from "vitest";
 import manifest from "../manifest.json" with { type: "json" };
 import { createServiceWorkerHandlers } from "../src/background/service-worker.js";
-import { initPopup } from "../src/popup/popup.js";
+import {
+  initPopup,
+  resolveDashboardUrlForBackend,
+  resolveEnvironmentPreset,
+} from "../src/popup/popup.js";
 import {
   validateExternalSender,
   validateIncomingMessage,
@@ -237,6 +241,7 @@ describe("Stage 17/18/20: Privacy Sanitizer & Extension Manifest Foundation", ()
     expect(typedManifest.host_permissions).toBeUndefined();
     expect(typedManifest.externally_connectable?.matches).toEqual([
       "http://localhost:3000/*",
+      "https://relay-zh6r.vercel.app/*",
     ]);
   });
 
@@ -1976,5 +1981,60 @@ describe("Stage 17/18/20: Privacy Sanitizer & Extension Manifest Foundation", ()
         value: origChrome,
       });
     }
+  });
+
+  it("supports both production (Vercel + Render) and local dev origins, rejects insecure remote HTTP, and opens matching dashboard", async () => {
+    // External sender validation allows both localhost:3000 and relay-zh6r.vercel.app, while rejecting arbitrary origins.
+    expect(validateExternalSender({ origin: "http://localhost:3000" }, "ext-id").allowed).toBe(true);
+    expect(validateExternalSender({ origin: "https://relay-zh6r.vercel.app" }, "ext-id").allowed).toBe(true);
+    expect(validateExternalSender({ origin: "https://evil.example" }, "ext-id").allowed).toBe(false);
+    expect(validateExternalSender({ origin: "https://relay-zh6r.vercel.app.evil.example" }, "ext-id").allowed).toBe(false);
+
+    // Preset & dashboard URL mapping keeps local and production paired accurately.
+    expect(resolveEnvironmentPreset("https://relay-backend-onmf.onrender.com")).toBe("production");
+    expect(resolveEnvironmentPreset("http://localhost:4000")).toBe("local");
+    expect(resolveEnvironmentPreset("https://staging.example")).toBe("custom");
+    expect(resolveDashboardUrlForBackend("https://relay-backend-onmf.onrender.com")).toBe("https://relay-zh6r.vercel.app");
+    expect(resolveDashboardUrlForBackend("http://localhost:4000")).toBe("http://localhost:3000");
+
+    // Insecure non-loopback HTTP auth target is rejected cleanly while Render HTTPS succeeds.
+    const sw = createServiceWorkerHandlers({
+      ownExtensionId: "dbhepchdaadchcnokaogjalfgfoaknop",
+      indexedDbFactory: createMockIndexedDbFactory().factory,
+      storage: {
+        async get() { return {}; },
+        async set() {},
+      },
+      browserApi: {
+        tabs: { async query() { return []; } },
+        windows: { async getAll() { return []; } },
+      },
+    });
+    const insecureAuth = await sw.processMessage(
+      {
+        protocolVersion: 1,
+        type: "relay:auth-connect",
+        credentials: {
+          mode: "credentials",
+          apiBaseUrl: "http://relay-backend-onmf.onrender.com",
+          email: "op@relay.dev",
+          password: "secret-password",
+        },
+      },
+      "internal",
+      { id: "dbhepchdaadchcnokaogjalfgfoaknop" },
+    );
+    expect(insecureAuth.ok).toBe(false);
+    if (!insecureAuth.ok) {
+      expect(insecureAuth.error.code).toBe("AUTH_FAILED");
+      expect(insecureAuth.error.message).toContain("HTTPS");
+    }
+
+    const vercelExtRead = await sw.processMessage(
+      { protocolVersion: 1, type: "relay:get-tab-history", limit: 10 },
+      "external",
+      { origin: "https://relay-zh6r.vercel.app" },
+    );
+    expect(vercelExtRead.ok).toBe(true);
   });
 });

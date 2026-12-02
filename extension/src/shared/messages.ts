@@ -10,8 +10,12 @@ import {
   type RelayProtocolErrorCode,
 } from "./types.js";
 
+export const LOCAL_DASHBOARD_ORIGIN = "http://localhost:3000";
+export const PRODUCTION_DASHBOARD_ORIGIN = "https://relay-zh6r.vercel.app";
+
 export const ALLOWED_DASHBOARD_ORIGINS = new Set<string>([
-  "http://localhost:3000",
+  LOCAL_DASHBOARD_ORIGIN,
+  PRODUCTION_DASHBOARD_ORIGIN,
 ]);
 
 const ALLOWED_INTERNAL_TYPES = new Set<string>([

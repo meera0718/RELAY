@@ -5,7 +5,10 @@ import type { CloudAuthSession, CloudAuthStateSummary } from "./types.js";
 export const CLOUD_AUTH_STORAGE_KEY = "relayCloudAuthSession";
 const AUTH_META_KEY = "auth_session";
 const TOKEN_EXPIRY_SKEW_MS = 30_000;
-const DEFAULT_API_BASE_URL = "http://localhost:4000";
+export const LOCAL_API_BASE_URL = "http://localhost:4000";
+export const PRODUCTION_API_BASE_URL = "https://relay-backend-onmf.onrender.com";
+const DEFAULT_API_BASE_URL = LOCAL_API_BASE_URL;
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
 
 interface StoredAuthWrapper {
   session: CloudAuthSession | null;
@@ -14,10 +17,29 @@ interface StoredAuthWrapper {
 
 function normalizeBaseUrl(rawUrl: string): string {
   const parsed = new URL(rawUrl.trim());
-  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-    throw new Error("API base URL must use http or https");
+  if (parsed.protocol === "https:") {
+    return parsed.origin;
   }
-  return parsed.origin;
+  if (parsed.protocol === "http:" && LOOPBACK_HOSTS.has(parsed.hostname)) {
+    return parsed.origin;
+  }
+  throw new Error(
+    "API base URL must use HTTPS (or HTTP only for localhost/loopback)",
+  );
+}
+
+function tryNormalizeBaseUrl(
+  rawUrl: string,
+): { ok: true; url: string } | { ok: false; message: string } {
+  try {
+    return { ok: true, url: normalizeBaseUrl(rawUrl) };
+  } catch (err) {
+    return {
+      ok: false,
+      message:
+        err instanceof Error ? err.message : "API base URL must be a valid URL",
+    };
+  }
 }
 
 export function createExtensionAuthManager(deps: {
@@ -230,7 +252,11 @@ export function createExtensionAuthManager(deps: {
       | { ok: true; status: CloudAuthStateSummary }
       | { ok: false; message: string }
     > {
-      const baseUrl = normalizeBaseUrl(input.apiBaseUrl);
+      const normalized = tryNormalizeBaseUrl(input.apiBaseUrl);
+      if (!normalized.ok) {
+        return normalized;
+      }
+      const baseUrl = normalized.url;
       const res = await fetcher(`${baseUrl}/api/v1/auth/sign-in`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -287,7 +313,11 @@ export function createExtensionAuthManager(deps: {
       | { ok: true; status: CloudAuthStateSummary }
       | { ok: false; message: string }
     > {
-      const baseUrl = normalizeBaseUrl(input.apiBaseUrl);
+      const normalized = tryNormalizeBaseUrl(input.apiBaseUrl);
+      if (!normalized.ok) {
+        return normalized;
+      }
+      const baseUrl = normalized.url;
       const token = input.accessToken.trim();
       if (!token) {
         return { ok: false, message: "Access token cannot be empty" };

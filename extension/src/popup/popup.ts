@@ -36,6 +36,43 @@ import {
   type RelayMessageResponse,
 } from "../shared/types.js";
 
+export const PRODUCTION_API_URL = "https://relay-backend-onmf.onrender.com";
+export const LOCAL_API_URL = "http://localhost:4000";
+export const PRODUCTION_DASHBOARD_URL = "https://relay-zh6r.vercel.app";
+export const LOCAL_DASHBOARD_URL = "http://localhost:3000";
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]"]);
+
+export function resolveEnvironmentPreset(
+  apiBaseUrl: string,
+): "production" | "local" | "custom" {
+  const normalized = apiBaseUrl.trim().replace(/\/+$/, "").toLowerCase();
+  if (normalized === PRODUCTION_API_URL) {
+    return "production";
+  }
+  if (normalized === LOCAL_API_URL) {
+    return "local";
+  }
+  return "custom";
+}
+
+export function resolveDashboardUrlForBackend(
+  apiBaseUrl: string | null | undefined,
+): string {
+  const raw = (apiBaseUrl ?? "").trim();
+  if (!raw) {
+    return PRODUCTION_DASHBOARD_URL;
+  }
+  try {
+    const parsed = new URL(raw);
+    if (LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase())) {
+      return LOCAL_DASHBOARD_URL;
+    }
+    return PRODUCTION_DASHBOARD_URL;
+  } catch {
+    return PRODUCTION_DASHBOARD_URL;
+  }
+}
+
 function sendRuntimeMessage(
   payload: RelayMessageRequest,
 ): Promise<RelayMessageResponse> {
@@ -488,7 +525,14 @@ function renderCloudSyncSection(
     lastErrorEl.textContent = options?.lastSyncError || "None";
   }
 
-  getRequiredElement<HTMLInputElement>("auth-api-url").value = auth.apiBaseUrl;
+  const apiUrlInput = getRequiredElement<HTMLInputElement>("auth-api-url");
+  if (auth.authenticated || auth.needsReauth || !apiUrlInput.value.trim()) {
+    apiUrlInput.value = auth.apiBaseUrl;
+  }
+  const envSelect = document.getElementById("auth-env-select") as HTMLSelectElement | null;
+  if (envSelect) {
+    envSelect.value = resolveEnvironmentPreset(apiUrlInput.value);
+  }
   getRequiredElement<HTMLDivElement>("auth-connect-form").hidden = auth.authenticated && !auth.needsReauth;
   getRequiredElement<HTMLDivElement>("auth-connected-controls").hidden = !auth.authenticated || auth.needsReauth;
 }
@@ -932,6 +976,23 @@ async function initPopup(): Promise<void> {
     const isToken = authModeSelect.value === "token";
     getRequiredElement<HTMLDivElement>("auth-credentials-fields").hidden = isToken;
     getRequiredElement<HTMLDivElement>("auth-token-fields").hidden = !isToken;
+  });
+
+  const authEnvSelect = document.getElementById("auth-env-select") as HTMLSelectElement | null;
+  const authApiUrlInput = getRequiredElement<HTMLInputElement>("auth-api-url");
+  if (authEnvSelect) {
+    authEnvSelect.addEventListener("change", () => {
+      if (authEnvSelect.value === "production") {
+        authApiUrlInput.value = PRODUCTION_API_URL;
+      } else if (authEnvSelect.value === "local") {
+        authApiUrlInput.value = LOCAL_API_URL;
+      }
+    });
+  }
+  authApiUrlInput.addEventListener("input", () => {
+    if (authEnvSelect) {
+      authEnvSelect.value = resolveEnvironmentPreset(authApiUrlInput.value);
+    }
   });
 
   authConnectBtn.addEventListener("click", async () => {
@@ -1451,7 +1512,13 @@ async function initPopup(): Promise<void> {
   if (openDashboardBtn) {
     openDashboardBtn.addEventListener("click", () => {
       if (typeof chrome !== "undefined" && chrome.tabs?.create) {
-        void chrome.tabs.create({ url: "http://localhost:3000" });
+        const activeBackendUrl =
+          currentStatus?.auth.authenticated
+            ? currentStatus.auth.apiBaseUrl
+            : getRequiredElement<HTMLInputElement>("auth-api-url").value;
+        void chrome.tabs.create({
+          url: resolveDashboardUrlForBackend(activeBackendUrl),
+        });
       }
     });
   }

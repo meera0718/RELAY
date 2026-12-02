@@ -198,6 +198,14 @@
       </div>
 
       <div id="auth-connect-form" class="preview-panel">
+        <label class="field-row" for="auth-env-select">
+          <span>Environment</span>
+          <select id="auth-env-select" class="interval-select">
+            <option value="production">Production (Render)</option>
+            <option value="local">Local Dev (localhost:4000)</option>
+            <option value="custom">Custom URL</option>
+          </select>
+        </label>
         <label class="field-row" for="auth-mode-select">
           <span>Sign-in mode</span>
           <select id="auth-mode-select" class="interval-select">
@@ -205,8 +213,8 @@
             <option value="token">Bearer Token</option>
           </select>
         </label>
-        <input type="url" id="auth-api-url" class="text-input" value="http://localhost:4000"
-          placeholder="Backend API URL (http://localhost:4000)" aria-label="Backend API URL" />
+        <input type="url" id="auth-api-url" class="text-input" value="https://relay-backend-onmf.onrender.com"
+          placeholder="Backend API URL (https://relay-backend-onmf.onrender.com or http://localhost:4000)" aria-label="Backend API URL" />
         <input type="text" id="auth-device-label" class="text-input" placeholder="Device label (e.g. Work Laptop)"
           aria-label="Device label" />
         <div id="auth-credentials-fields" class="stack-fields">
