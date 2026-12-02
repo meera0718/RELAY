@@ -1,0 +1,1101 @@
+import assert from "node:assert/strict";
+import { describe, it } from "node:test";
+import {
+  computeAuthoritativeOutboxCounts,
+  DEFAULT_LOCAL_TAB_HISTORY_PREFERENCES,
+  deriveTabHistoryViewState,
+  describeUnavailableChromeMessaging,
+  fetchExtensionTabHistory,
+  isValidChromeExtensionId,
+  loadLocalTabHistoryPreferences,
+  normalizeExtensionIdInput,
+  probeRelayExtension,
+  resolveDashboardRemoteSnapshotCount,
+  saveLocalTabHistoryPreferences,
+  validateChromeExtensionId,
+} from "./extensionBridge";
+import { createRelayApiClient, RelayApiError } from "./relayApi";
+import {
+  clearStoredAuthSession,
+  getConfiguredExtensionId,
+  isAuthSessionExpired,
+  resetPasswordWithRelayBackend,
+  saveStoredAuthSession,
+  setConfiguredExtensionId,
+  signInWithRelayBackend,
+  signUpWithRelayBackend,
+  type RelayLiveAuthSession,
+} from "./relayAuth";
+import {
+  buildLiveRecoveryIntelligence,
+  compareBackendSnapshots,
+} from "./timeTravelAdapter";
+import {
+  getToastDurationMs,
+  resolveRestoreSnapshotRequest,
+  resolveTimeTravelCheckpointSelection,
+} from "./timeTravelRestore";
+import {
+  computePollDelayMs,
+  haveSameSerializedState,
+  resolveActiveConflictId,
+  resolveSelectedSnapshotId,
+  subscribeToRelayRealtime,
+  type LiveConnectionState,
+  type RealtimeTransportMode,
+} from "./relayRealtime";
+
+describe("Stage 29: Real Dashboard Integration (Auth, API, Extension Bridge, Time Travel & Recovery Intelligence)", () => {
+  it("authenticates against backend /sign-in cleanly, handles 401 refresh, offline errors, and real API operations", async () => {
+    const signInFail = await signInWithRelayBackend({
+      apiBaseUrl: "http://localhost:4000",
+      email: "bad@relay.dev",
+      password: "wrong",
+      rememberSession: false,
+      fetchFn: async () =>
+        new Response(JSON.stringify({ error: { message: "Invalid credentials" } }), {
+          status: 401,
+        }),
+    });
+    assert.equal(signInFail.ok, false);
+
+    let session: RelayLiveAuthSession | null = {
+      accessToken: "expired-access",
+      refreshToken: "refresh-1",
+      expiresAt: new Date(Date.now() - 60_000).toISOString(),
+      apiBaseUrl: "http://localhost:4000",
+      user: { id: "u-1", email: "op@relay.dev" },
+    };
+    assert.equal(isAuthSessionExpired(session), true);
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/refresh")) {
+        return new Response(
+          JSON.stringify({
+            accessToken: "fresh-access",
+            refreshToken: "refresh-2",
+            expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+            user: { id: "u-1", email: "op@relay.dev" },
+          }),
+          { status: 200 },
+        );
+      }
+      const auth = (init?.headers as Record<string, string>)?.Authorization ?? "";
+      if (auth !== "Bearer fresh-access") {
+        return new Response(null, { status: 401 });
+      }
+      if (url.includes("/api/v1/workspaces")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: "ws-1",
+                name: "Live Ops",
+                slug: "live-ops",
+                description: "",
+                initials: "LO",
+                accentToken: "accent",
+                environment: "Production",
+                createdAt: "2026-11-30T10:00:00.000Z",
+                updatedAt: "2026-11-30T10:00:00.000Z",
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/v1/devices")) {
+        return new Response(JSON.stringify({ data: [] }), { status: 200 });
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    const api = createRelayApiClient({
+      getSession: () => session,
+      onSessionUpdated: (next) => {
+        session = next;
+      },
+      fetchFn: mockFetch,
+    });
+
+    const workspaces = await api.listWorkspaces();
+    assert.equal(workspaces.length, 1);
+    assert.equal(workspaces[0]?.name, "Live Ops");
+    assert.equal(session?.accessToken, "fresh-access");
+
+    const offlineApi = createRelayApiClient({
+      getSession: () => session,
+      fetchFn: async () => {
+        throw new TypeError("Failed to fetch");
+      },
+    });
+    await assert.rejects(offlineApi.listDevices(), (err: unknown) => err instanceof RelayApiError && err.isOffline);
+
+    const unauthApi = createRelayApiClient({ getSession: () => null });
+    await assert.rejects(
+      unauthApi.listWorkspaces(),
+      (err: unknown) => err instanceof RelayApiError && err.isUnauthorized && err.status === 401,
+    );
+
+    saveStoredAuthSession(session!, false);
+    clearStoredAuthSession();
+  });
+
+  it("bridges safely to Chrome externally_connectable API and handles unavailable extension honestly", async () => {
+    const missingId = await probeRelayExtension("");
+    assert.equal(missingId.connected, false);
+    if (!missingId.connected) {
+      assert.equal(missingId.reason, "missing_extension_id");
+    }
+
+    const noChrome = await probeRelayExtension("ext-123", {});
+    assert.equal(noChrome.connected, false);
+    if (!noChrome.connected) {
+      assert.equal(noChrome.reason, "not_chrome_browser");
+    }
+
+    const connected = await probeRelayExtension("ext-123", {
+      runtime: {
+        sendMessage(_id, msg, cb) {
+          assert.deepEqual(msg, { protocolVersion: 1, type: "relay:get-status" });
+          cb({
+            ok: true,
+            data: {
+              connectionState: "cloud_target_configured",
+              cloudSyncEnabled: true,
+              extensionVersion: "0.1.0",
+              lastCaptureAt: "2026-11-30T12:00:00.000Z",
+              lastCapturedTabCount: 5,
+              lastOmittedTabCount: 0,
+              lastRedactedUrlCount: 0,
+              storageUsage: {
+                available: true,
+                snapshotCount: 3,
+                totalBytes: 1024,
+                health: "healthy",
+                pendingUploadCount: 0,
+                failedOrPausedQueueCount: 0,
+              },
+              outbox: {
+                pendingCount: 0,
+                retryScheduledCount: 0,
+                authPausedCount: 0,
+                deadLetterCount: 0,
+              },
+              sync: {
+                lastSyncAt: "2026-11-30T12:01:00.000Z",
+                lastSyncStatus: "synced",
+                lastSyncMessage: "Up to date",
+              },
+              lastInterruptionClassification: "normal_startup",
+            },
+          });
+        },
+      },
+    });
+    assert.equal(connected.connected, true);
+    if (connected.connected) {
+      assert.equal(connected.telemetry.storageUsage.snapshotCount, 3);
+      assert.deepEqual(
+        computeAuthoritativeOutboxCounts(connected.telemetry.outbox),
+        {
+          activePendingCount: 0,
+          pausedOrFailedCount: 0,
+          totalActionableCount: 0,
+          completedCount: 0,
+        },
+      );
+    }
+    assert.deepEqual(
+      computeAuthoritativeOutboxCounts({
+        pendingCount: 1,
+        retryScheduledCount: 2,
+        inFlightCount: 1,
+        authPausedCount: 1,
+        deadLetterCount: 1,
+        completedCount: 4,
+      }),
+      {
+        activePendingCount: 4,
+        pausedOrFailedCount: 2,
+        totalActionableCount: 6,
+        completedCount: 4,
+      },
+    );
+
+    assert.equal(
+      resolveDashboardRemoteSnapshotCount({
+        isLiveMode: true,
+        liveWorkspaceSnapshotCount: 3,
+        extensionRemoteSnapshotCount: 0,
+      }),
+      3,
+    );
+    assert.equal(
+      resolveDashboardRemoteSnapshotCount({
+        isLiveMode: true,
+        liveWorkspaceSnapshotCount: 0,
+        extensionRemoteSnapshotCount: 2,
+      }),
+      2,
+    );
+    assert.equal(
+      resolveDashboardRemoteSnapshotCount({
+        isLiveMode: false,
+        liveWorkspaceSnapshotCount: 12,
+        extensionRemoteSnapshotCount: 4,
+      }),
+      4,
+    );
+    assert.equal(
+      resolveDashboardRemoteSnapshotCount({
+        isLiveMode: false,
+        liveWorkspaceSnapshotCount: 12,
+        extensionRemoteSnapshotCount: undefined,
+      }),
+      0,
+    );
+  });
+
+  it("computes real Stage 27 comparison diffs and Stage 28 recovery intelligence from live backend snapshot DTOs", async () => {
+    const diff = compareBackendSnapshots(
+      {
+        snapshotId: "snap-1",
+        workspaceId: "ws-1",
+        sessionId: "sess-1",
+        parentSnapshotId: null,
+        name: "Older",
+        description: "",
+        trigger: "manual",
+        tabCount: 1,
+        formDraftCount: 0,
+        scrollPositionSaved: false,
+        sizeBytes: 100,
+        checksumSha256: "a".repeat(64),
+        capturedAt: "2026-11-30T10:00:00.000Z",
+        preservedTabs: [
+          { url: "https://relay.dev/docs", title: "Docs", active: true, pinned: false, windowId: "1" },
+        ],
+      },
+      {
+        snapshotId: "snap-2",
+        workspaceId: "ws-1",
+        sessionId: "sess-1",
+        parentSnapshotId: "snap-1",
+        name: "Newer",
+        description: "",
+        trigger: "manual",
+        tabCount: 2,
+        formDraftCount: 0,
+        scrollPositionSaved: false,
+        sizeBytes: 180,
+        checksumSha256: "b".repeat(64),
+        capturedAt: "2026-11-30T10:15:00.000Z",
+        preservedTabs: [
+          { url: "https://relay.dev/docs", title: "Docs", active: false, pinned: true, windowId: "1" },
+          { url: "https://github.com/relay", title: "GitHub", active: true, pinned: false, windowId: "1" },
+        ],
+      },
+    );
+
+    assert.equal(diff.lineageRelation, "direct_parent");
+    assert.equal(diff.addedTabs.length, 1);
+    assert.equal(diff.pinnedTabChanges.length, 1);
+
+    const intel = await buildLiveRecoveryIntelligence({
+      snapshotItems: [
+        {
+          id: "snap-2",
+          workspaceId: "ws-1",
+          sessionId: "sess-1",
+          userId: "u-1",
+          deviceId: "dev-1",
+          deviceLabel: "Laptop",
+          parentSnapshotId: "snap-1",
+          name: "Newer",
+          description: "",
+          status: "available",
+          syncStatus: "synced",
+          trigger: "manual",
+          tabCount: 2,
+          formDraftCount: 0,
+          scrollPositionSaved: false,
+          sizeBytes: 180,
+          checksumSha256: "b".repeat(64),
+          idempotencyKey: "idem-2",
+          createdAt: "2026-11-30T10:15:00.000Z",
+        },
+      ],
+      downloadedPayloads: new Map(),
+      conflicts: [],
+      targetSessionId: "sess-1",
+    });
+
+    assert.equal(intel.recommendedCandidate?.candidateId, "snap-2");
+    assert.equal(intel.recommendedCandidate?.readinessState, "remote_download_required");
+
+    const signUpEmailConfirm = await signUpWithRelayBackend({
+      apiBaseUrl: "http://localhost:4000",
+      email: "user_4@gmail.com",
+      password: "user-entered-only-in-test",
+      rememberSession: false,
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            requiresEmailConfirmation: true,
+            accessToken: null,
+            refreshToken: null,
+            user: { id: "u-4", email: "user_4@gmail.com" },
+            message: "Check your email to confirm your account.",
+          }),
+          { status: 202 },
+        ),
+    });
+    assert.equal(signUpEmailConfirm.ok, true);
+    if (signUpEmailConfirm.ok) {
+      assert.equal(signUpEmailConfirm.requiresEmailConfirmation, true);
+    }
+
+    const resetRes = await resetPasswordWithRelayBackend({
+      apiBaseUrl: "http://localhost:4000",
+      email: "user_4@gmail.com",
+      fetchFn: async () =>
+        new Response(JSON.stringify({ ok: true, message: "Reset link sent." }), { status: 200 }),
+    });
+    assert.equal(resetRes.ok, true);
+
+    const savedPrefs = loadLocalTabHistoryPreferences();
+    assert.deepEqual(savedPrefs, DEFAULT_LOCAL_TAB_HISTORY_PREFERENCES);
+    saveLocalTabHistoryPreferences({
+      tabHistoryEnabled: true,
+      tabHistoryRetentionDays: 90,
+      excludedDomains: ["mail.google.com"],
+      syncTabHistoryToCloud: false,
+      offlineAutoQueueEnabled: true,
+    });
+
+    const connectedTelemetry = await probeRelayExtension("abcdefabcdefabcdefabcdefabcdefab", {
+      runtime: {
+        sendMessage: (_id, _msg, cb) =>
+          cb({
+            ok: true,
+            data: {
+              connectionState: "foundation_local_only",
+              cloudSyncEnabled: false,
+              extensionVersion: "0.1.0",
+              lastCaptureAt: "2026-12-01T10:00:00.000Z",
+              lastCapturedTabCount: 4,
+              lastOmittedTabCount: 3,
+              lastRedactedUrlCount: 1,
+              networkSyncStatus: {
+                state: "offline_local",
+                label: "Offline — saving locally",
+                detail: "Local preservation active",
+                online: false,
+              },
+              tabHistory: {
+                enabled: true,
+                totalOpenings: 5,
+                uniquePages: 3,
+                currentSessionId: "bsess-1",
+                topWebsite: { domain: "github.com", siteLabel: "GitHub", openCount: 3 },
+                websites: [],
+                pages: [],
+                sessionStats: [],
+                recentActivity: [],
+              },
+              storageUsage: {
+                available: true,
+                snapshotCount: 2,
+                totalBytes: 2048,
+                health: "healthy",
+                pendingUploadCount: 1,
+                failedOrPausedQueueCount: 0,
+              },
+              outbox: {
+                pendingCount: 1,
+                retryScheduledCount: 0,
+                authPausedCount: 0,
+                deadLetterCount: 0,
+              },
+              sync: {
+                lastSyncAt: null,
+                lastSyncStatus: "offline",
+                lastSyncMessage: "Offline",
+              },
+              lastInterruptionClassification: null,
+            },
+          }),
+      },
+    });
+    assert.equal(connectedTelemetry.connected, true);
+    if (connectedTelemetry.connected) {
+      assert.equal(connectedTelemetry.telemetry.tabHistory?.topWebsite?.siteLabel, "GitHub");
+      assert.equal(connectedTelemetry.telemetry.networkSyncStatus?.state, "offline_local");
+    }
+  });
+
+  it("prevents overlapping polling ticks, applies bounded backoff on failures, and stabilizes WS fallback indicator", async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let calls = 0;
+    let shouldFail = false;
+    const pollGate: { resolve: (() => void) | null } = { resolve: null };
+    const states: Array<{ state: LiveConnectionState; transport: RealtimeTransportMode }> = [];
+
+    const unsubscribe = subscribeToRelayRealtime({
+      accessToken: "tok",
+      userId: "u-1",
+      workspaceId: "ws-1",
+      pollIntervalMs: 25,
+      maxBackoffMs: 100,
+      publicConfigOverride: null,
+      isOnline: () => true,
+      isDocumentVisible: () => true,
+      onStateChange: (state, transport) => {
+        states.push({ state, transport });
+      },
+      onChange: async () => {
+        calls += 1;
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          if (calls === 1) {
+            await new Promise<void>((resolve) => {
+              pollGate.resolve = resolve;
+            });
+          }
+          return !shouldFail;
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+
+    // Wait longer than pollIntervalMs while first poll is still in flight -> no overlap allowed.
+    await new Promise((r) => setTimeout(r, 70));
+    assert.equal(calls, 1);
+    assert.equal(maxInFlight, 1);
+
+    pollGate.resolve?.();
+    await new Promise((r) => setTimeout(r, 45));
+    assert.ok(calls >= 2, "next poll should run after first completes");
+    assert.equal(maxInFlight, 1);
+
+    // Failures should transition stably to RECONNECTING and back off instead of tight looping.
+    shouldFail = true;
+    const callsBeforeFail = calls;
+    await new Promise((r) => setTimeout(r, 90));
+    assert.ok(calls - callsBeforeFail <= 2);
+    assert.equal(states.some((s) => s.state === "RECONNECTING" && s.transport === "polling_fallback"), true);
+
+    unsubscribe();
+    const callsAfterDispose = calls;
+    await new Promise((r) => setTimeout(r, 60));
+    assert.equal(calls, callsAfterDispose);
+
+    // Bounded exponential backoff calculation
+    assert.equal(computePollDelayMs(15_000, 0, 120_000), 15_000);
+    assert.equal(computePollDelayMs(15_000, 1, 120_000), 30_000);
+    assert.equal(computePollDelayMs(15_000, 2, 120_000), 60_000);
+    assert.equal(computePollDelayMs(15_000, 3, 120_000), 120_000);
+    assert.equal(computePollDelayMs(15_000, 8, 120_000), 120_000);
+  });
+
+  it("ignores noisy WS channel errors once polling fallback is active and debounces rapid realtime events", async () => {
+    const states: Array<{ state: LiveConnectionState; transport: RealtimeTransportMode }> = [];
+    const changedTables: string[] = [];
+    const wsHolder: { onStatus: ((status: string) => void) | null } = { onStatus: null };
+    const tableHandlers = new Map<string, () => void>();
+    let removedChannel = false;
+
+    const fakeClient = {
+      realtime: { setAuth: async () => {} },
+      channel: () => {
+        const ch = {
+          on: (_type: string, filter: { table: string }, cb: () => void) => {
+            tableHandlers.set(filter.table, cb);
+            return ch;
+          },
+          subscribe: (cb: (status: string) => void) => {
+            wsHolder.onStatus = cb;
+            return ch;
+          },
+        };
+        return ch;
+      },
+      removeChannel: async () => {
+        removedChannel = true;
+      },
+    };
+
+    const unsubscribe = subscribeToRelayRealtime({
+      accessToken: "tok",
+      userId: "u-1",
+      workspaceId: "ws-1",
+      pollIntervalMs: 30,
+      publicConfigOverride: { url: "https://example.supabase.co", anonKey: "anon" },
+      createRealtimeClient: () => fakeClient as never,
+      isOnline: () => true,
+      isDocumentVisible: () => true,
+      onChange: (table) => {
+        changedTables.push(table);
+      },
+      onStateChange: (state, transport) => {
+        states.push({ state, transport });
+      },
+    });
+
+    assert.deepEqual(states, [{ state: "CONNECTING", transport: "supabase_ws" }]);
+
+    // WS times out -> transitions to polling fallback, then noisy repeated CHANNEL_ERROR does not reset indicator.
+    wsHolder.onStatus?.("TIMED_OUT");
+    wsHolder.onStatus?.("CHANNEL_ERROR");
+    wsHolder.onStatus?.("TIMED_OUT");
+    assert.deepEqual(states, [
+      { state: "CONNECTING", transport: "supabase_ws" },
+      { state: "RECONNECTING", transport: "polling_fallback" },
+    ]);
+
+    // First successful poll stabilizes state to LIVE (polling_fallback); subsequent polls stay LIVE without re-emitting.
+    await new Promise((r) => setTimeout(r, 85));
+    assert.deepEqual(states, [
+      { state: "CONNECTING", transport: "supabase_ws" },
+      { state: "RECONNECTING", transport: "polling_fallback" },
+      { state: "LIVE", transport: "polling_fallback" },
+    ]);
+
+    // Another noisy WS error while polling is healthy does NOT flash RECONNECTING or CONNECTING.
+    wsHolder.onStatus?.("CHANNEL_ERROR");
+    assert.equal(states.length, 3);
+
+    // Rapid postgres_changes burst collapses into one debounced refresh.
+    tableHandlers.get("snapshots")?.();
+    tableHandlers.get("sessions")?.();
+    tableHandlers.get("recovery_points")?.();
+    await new Promise((r) => setTimeout(r, 290));
+    assert.equal(changedTables.includes("recovery_points"), true);
+    assert.equal(changedTables.includes("sessions"), false);
+
+    unsubscribe();
+    assert.equal(removedChannel, true);
+  });
+
+  it("preserves auth session across transient refresh failures and preserves UI selection across background data updates", async () => {
+    let session: RelayLiveAuthSession | null = {
+      accessToken: "expired-access",
+      refreshToken: "refresh-1",
+      expiresAt: new Date(Date.now() - 60_000).toISOString(),
+      apiBaseUrl: "http://localhost:4000",
+      user: { id: "u-1", email: "op@relay.dev" },
+    };
+    let clearedUpdates = 0;
+
+    const transientApi = createRelayApiClient({
+      getSession: () => session,
+      onSessionUpdated: (next) => {
+        if (!next) clearedUpdates += 1;
+        session = next;
+      },
+      fetchFn: async () => {
+        throw new TypeError("Network timeout");
+      },
+    });
+
+    await assert.rejects(
+      transientApi.listWorkspaces(),
+      (err: unknown) => err instanceof RelayApiError && err.isOffline,
+    );
+    assert.equal(clearedUpdates, 0);
+    assert.notEqual(session, null);
+
+    // State equality avoids resetting child state when background poll returns identical data.
+    const snapA = [{ id: "snap-2" }, { id: "snap-1" }];
+    const snapACopy = [{ id: "snap-2" }, { id: "snap-1" }];
+    const snapB = [{ id: "snap-3" }, { id: "snap-2" }, { id: "snap-1" }];
+    assert.equal(haveSameSerializedState(snapA, snapACopy), true);
+    assert.equal(haveSameSerializedState(snapA, snapB), false);
+
+    // Selected snapshot checkpoint stays pinned by ID when a newer snapshot arrives at index 0.
+    assert.equal(resolveSelectedSnapshotId(snapB, "snap-1"), "snap-1");
+    assert.equal(resolveSelectedSnapshotId(snapB, "missing"), "snap-3");
+
+    // Selected conflict stays active across background refresh until resolved/removed.
+    assert.equal(resolveActiveConflictId([{ id: "c-1" }, { id: "c-2" }], "c-2"), "c-2");
+    assert.equal(resolveActiveConflictId([{ id: "c-1" }], "c-2"), null);
+  });
+
+  it("validates Extension IDs, persists them safely, handles timeout/profile errors, fetches relay:get-tab-history, and derives all 10 TabHistory states without fake zeros", async () => {
+    const validId = "dbhepchdaadchcnokaogjalfgfoaknop";
+    assert.equal(isValidChromeExtensionId(validId), true);
+    assert.equal(normalizeExtensionIdInput("  DBHEPCHDAADCHCNOKAOGJALFGFOAKNOP "), validId);
+    assert.equal(isValidChromeExtensionId("invalid-id-123"), false);
+    assert.equal(validateChromeExtensionId("").valid, false);
+    const invalidCheck = validateChromeExtensionId("xyz");
+    assert.equal(invalidCheck.valid, false);
+    if (!invalidCheck.valid) {
+      assert.equal(invalidCheck.reason, "invalid_extension_id");
+    }
+
+    // Verify extension ID localStorage persistence & env fallback cleanly in mocked window.
+    const origWindow = globalThis.window;
+    const lsMap = new Map<string, string>();
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      value: {
+        localStorage: {
+          getItem: (k: string) => lsMap.get(k) ?? null,
+          setItem: (k: string, v: string) => { lsMap.set(k, v); },
+          removeItem: (k: string) => { lsMap.delete(k); },
+        },
+      },
+    });
+    try {
+      setConfiguredExtensionId(validId);
+      assert.equal(getConfiguredExtensionId(), validId);
+      setConfiguredExtensionId("");
+      assert.equal(getConfiguredExtensionId(), "");
+    } finally {
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        value: origWindow,
+      });
+    }
+
+    // Strict probe catches invalid IDs before invoking Chrome runtime.
+    const invalidProbe = await probeRelayExtension("not-a-chrome-id", { strictIdFormat: true });
+    assert.equal(invalidProbe.connected, false);
+    if (!invalidProbe.connected) {
+      assert.equal(invalidProbe.reason, "invalid_extension_id");
+    }
+
+    // Chrome runtime Receiving end does not exist -> "not_installed" (profile mismatch / disabled).
+    const mockRuntimeWithError = (errMsg: string) => {
+      const rt: {
+        lastError?: { message?: string };
+        sendMessage: (_id: string, _msg: unknown, cb: (res: unknown) => void) => void;
+      } = {
+        sendMessage(_id, _msg, cb) {
+          rt.lastError = { message: errMsg };
+          cb(undefined);
+        },
+      };
+      return { runtime: rt };
+    };
+
+    const notInstalled = await probeRelayExtension(validId, {
+      strictIdFormat: true,
+      runtimeSource: mockRuntimeWithError("Could not establish connection. Receiving end does not exist."),
+    });
+    assert.equal(notInstalled.connected, false);
+    if (!notInstalled.connected) {
+      assert.equal(notInstalled.reason, "not_installed");
+    }
+
+    const permDenied = await probeRelayExtension(validId, {
+      strictIdFormat: true,
+      runtimeSource: mockRuntimeWithError("Sender origin not allowed by externally_connectable"),
+    });
+    assert.equal(permDenied.connected, false);
+    if (!permDenied.connected) {
+      assert.equal(permDenied.reason, "permission_denied");
+    }
+
+    const offlineFail = await probeRelayExtension(validId, {
+      strictIdFormat: true,
+      isOnline: false,
+      runtimeSource: mockRuntimeWithError("Service worker transport failure"),
+    });
+    assert.equal(offlineFail.connected, false);
+    if (!offlineFail.connected) {
+      assert.equal(offlineFail.reason, "offline");
+    }
+
+    // Timeout prevents infinite in-flight hang if service worker never invokes callback.
+    const timedOut = await probeRelayExtension(validId, {
+      strictIdFormat: true,
+      timeoutMs: 25,
+      runtimeSource: {
+        runtime: {
+          sendMessage() {
+            // Intentionally never invoke callback.
+          },
+        },
+      },
+    });
+    assert.equal(timedOut.connected, false);
+    if (!timedOut.connected) {
+      assert.equal(timedOut.reason, "timeout");
+    }
+
+    // Full probe retrieves relay:get-status + relay:get-tab-history directly.
+    const sampleHistory = {
+      enabled: true,
+      totalOpenings: 5,
+      uniquePages: 2,
+      currentSessionId: "bsess-1",
+      topWebsite: { domain: "github.com", siteLabel: "GitHub", openCount: 4 },
+      websites: [
+        {
+          domain: "github.com",
+          siteLabel: "GitHub",
+          openCount: 4,
+          uniquePageCount: 1,
+          sessionCount: 1,
+          firstOpenedAt: "2026-12-02T09:00:00.000Z",
+          lastOpenedAt: "2026-12-02T09:10:00.000Z",
+        },
+      ],
+      pages: [
+        {
+          normalizedUrl: "https://github.com/org/relay",
+          domain: "github.com",
+          siteLabel: "GitHub",
+          title: "RELAY Repo",
+          openCount: 4,
+          firstOpenedAt: "2026-12-02T09:00:00.000Z",
+          lastOpenedAt: "2026-12-02T09:10:00.000Z",
+          sessionCount: 1,
+          lastSessionId: "bsess-1",
+        },
+      ],
+      sessionStats: [],
+      recentActivity: [
+        {
+          eventId: "ev-1",
+          normalizedUrl: "https://github.com/org/relay",
+          domain: "github.com",
+          siteLabel: "GitHub",
+          title: "RELAY Repo",
+          source: "created" as const,
+          browserSessionId: "bsess-1",
+          openedAt: "2026-12-02T09:10:00.000Z",
+        },
+      ],
+    };
+
+    const fullBridge = await probeRelayExtension(validId, {
+      strictIdFormat: true,
+      includeTabHistory: true,
+      runtimeSource: {
+        runtime: {
+          sendMessage(_id, msg, cb) {
+            const payload = msg as { type?: string };
+            if (payload.type === "relay:get-status") {
+              cb({
+                ok: true,
+                data: {
+                  connectionState: "foundation_local_only",
+                  cloudSyncEnabled: false,
+                  extensionVersion: "0.1.0",
+                  lastCaptureAt: null,
+                  lastCapturedTabCount: 0,
+                  lastOmittedTabCount: 0,
+                  lastRedactedUrlCount: 0,
+                  storageUsage: {
+                    available: true,
+                    snapshotCount: 1,
+                    totalBytes: 512,
+                    health: "healthy",
+                    pendingUploadCount: 0,
+                    failedOrPausedQueueCount: 0,
+                  },
+                  outbox: {
+                    pendingCount: 0,
+                    retryScheduledCount: 0,
+                    authPausedCount: 0,
+                    deadLetterCount: 0,
+                  },
+                  sync: { lastSyncAt: null, lastSyncStatus: "idle", lastSyncMessage: "" },
+                  lastInterruptionClassification: null,
+                },
+              });
+              return;
+            }
+            if (payload.type === "relay:get-tab-history") {
+              cb({ ok: true, data: sampleHistory });
+              return;
+            }
+            cb({ ok: false, error: { message: "Unexpected message" } });
+          },
+        },
+      },
+    });
+    assert.equal(fullBridge.connected, true);
+    if (fullBridge.connected) {
+      assert.equal(fullBridge.tabHistory?.totalOpenings, 5);
+      assert.equal(fullBridge.tabHistoryError, null);
+    }
+
+    // Protocol error on relay:get-tab-history surfaces explicit error without faking 0 counts.
+    const dataErrorRes = await fetchExtensionTabHistory(validId, {
+      strictIdFormat: true,
+      runtimeSource: {
+        runtime: {
+          sendMessage(_id, _msg, cb) {
+            cb({ ok: false, error: { code: "INTERNAL_ERROR", message: "IndexedDB unavailable" } });
+          },
+        },
+      },
+    });
+    assert.equal(dataErrorRes.ok, false);
+    if (!dataErrorRes.ok) {
+      assert.equal(dataErrorRes.reason, "protocol_error");
+    }
+
+    // Verify all 10 TabHistoryView states & ensure zero fake verified counts when disconnected/failed.
+    const sNotConfigured = deriveTabHistoryViewState({
+      extensionId: "",
+      extensionBridge: null,
+      trackingEnabled: true,
+    });
+    assert.equal(sNotConfigured.state, "not_configured");
+    assert.equal(sNotConfigured.hasVerifiedSummary, false);
+
+    const sNotInstalled = deriveTabHistoryViewState({
+      extensionId: validId,
+      extensionBridge: notInstalled,
+      trackingEnabled: true,
+    });
+    assert.equal(sNotInstalled.state, "not_installed");
+    assert.equal(sNotInstalled.hasVerifiedSummary, false);
+
+    const sUnavailable = deriveTabHistoryViewState({
+      extensionId: validId,
+      extensionBridge: { connected: false, reason: "unreachable", message: "SW asleep" },
+      trackingEnabled: true,
+    });
+    assert.equal(sUnavailable.state, "unavailable");
+    assert.equal(sUnavailable.hasVerifiedSummary, false);
+
+    const sPermDenied = deriveTabHistoryViewState({
+      extensionId: validId,
+      extensionBridge: permDenied,
+      trackingEnabled: true,
+    });
+    assert.equal(sPermDenied.state, "permission_denied");
+    assert.equal(sPermDenied.hasVerifiedSummary, false);
+
+    const sTesting = deriveTabHistoryViewState({
+      extensionId: validId,
+      extensionBridge: null,
+      isTesting: true,
+      trackingEnabled: true,
+    });
+    assert.equal(sTesting.state, "testing");
+    assert.equal(sTesting.hasVerifiedSummary, false);
+
+    const sOffline = deriveTabHistoryViewState({
+      extensionId: validId,
+      extensionBridge: offlineFail,
+      isOnline: false,
+      trackingEnabled: true,
+    });
+    assert.equal(sOffline.state, "offline");
+    assert.equal(sOffline.hasVerifiedSummary, false);
+
+    const sTimeout = deriveTabHistoryViewState({
+      extensionId: validId,
+      extensionBridge: timedOut,
+      trackingEnabled: true,
+    });
+    assert.equal(sTimeout.state, "timeout");
+    assert.equal(sTimeout.hasVerifiedSummary, false);
+
+    const sDataError = deriveTabHistoryViewState({
+      extensionId: validId,
+      extensionBridge: fullBridge.connected
+        ? { ...fullBridge, tabHistory: null, tabHistoryError: "IndexedDB unavailable" }
+        : fullBridge,
+      trackingEnabled: true,
+    });
+    assert.equal(sDataError.state, "data_error");
+    assert.equal(sDataError.hasVerifiedSummary, false);
+
+    const sConnectedEmpty = deriveTabHistoryViewState({
+      extensionId: validId,
+      extensionBridge: fullBridge.connected
+        ? {
+            ...fullBridge,
+            tabHistory: {
+              ...sampleHistory,
+              totalOpenings: 0,
+              uniquePages: 0,
+              topWebsite: null,
+              websites: [],
+              pages: [],
+              recentActivity: [],
+            },
+          }
+        : fullBridge,
+      trackingEnabled: true,
+    });
+    assert.equal(sConnectedEmpty.state, "connected_empty");
+    assert.equal(sConnectedEmpty.hasVerifiedSummary, true);
+    assert.equal(sConnectedEmpty.summary?.totalOpenings, 0);
+
+    const sConnectedPopulated = deriveTabHistoryViewState({
+      extensionId: validId,
+      extensionBridge: fullBridge,
+      isOnline: false, // Even offline, verified connected local IndexedDB stats render!
+      trackingEnabled: true,
+    });
+    assert.equal(sConnectedPopulated.state, "connected_populated");
+    assert.equal(sConnectedPopulated.hasVerifiedSummary, true);
+    assert.equal(sConnectedPopulated.summary?.totalOpenings, 5);
+
+    // Unavailable Chrome external messaging diagnostics distinguish 127.0.0.1 origin, Edge browser, and Chrome reload/profile/Incognito.
+    const wrongOriginMsg = describeUnavailableChromeMessaging({
+      origin: "http://127.0.0.1:3000",
+      userAgent: "Chrome/132.0.0.0",
+      hasWindowChrome: true,
+    });
+    assert.match(wrongOriginMsg, /http:\/\/127\.0\.0\.1:3000/);
+    assert.match(wrongOriginMsg, /http:\/\/localhost:3000/);
+
+    const edgeMsg = describeUnavailableChromeMessaging({
+      origin: "http://localhost:3000",
+      userAgent: "Mozilla/5.0 Chrome/132.0.0.0 Edg/132.0.0.0",
+      hasWindowChrome: true,
+    });
+    assert.match(edgeMsg, /Microsoft Edge/i);
+
+    const reloadOrProfileProbe = await probeRelayExtension(validId, {
+      strictIdFormat: true,
+      environmentHint: {
+        origin: "http://localhost:3000",
+        userAgent: "Mozilla/5.0 Chrome/132.0.0.0 Safari/537.36",
+        hasWindowChrome: true,
+      },
+      runtimeSource: {},
+    });
+    assert.equal(reloadOrProfileProbe.connected, false);
+    if (!reloadOrProfileProbe.connected) {
+      assert.equal(reloadOrProfileProbe.reason, "not_chrome_browser");
+      assert.match(reloadOrProfileProbe.message, /chrome:\/\/extensions/i);
+      assert.match(reloadOrProfileProbe.message, /Incognito/i);
+    }
+  });
+
+  it("handles Live vs Demo Time Travel restore, missing/expired snapshots, stale checkpoint explanations, repeated clicks, and toast duration honestly", () => {
+    const sampleSnaps = [
+      {
+        id: "snap-new",
+        workspaceId: "ws-1",
+        sessionId: "sess-1",
+        name: "Latest Checkpoint",
+        description: "",
+        deviceLabel: "Work Laptop",
+        browserLabel: "Chrome",
+        createdAt: "2026-12-02T12:00:00.000Z",
+        trigger: "manual" as const,
+        tabCount: 4,
+        formDraftCount: 0,
+        scrollPositionSaved: false,
+        sizeBytes: 1024,
+        checksum: "abc",
+        status: "available" as const,
+        syncStatus: "synced" as const,
+        preservedTabs: [],
+      },
+      {
+        id: "snap-expired",
+        workspaceId: "ws-1",
+        sessionId: "sess-1",
+        name: "Expired Checkpoint",
+        description: "",
+        deviceLabel: "Work Laptop",
+        browserLabel: "Chrome",
+        createdAt: "2026-12-01T12:00:00.000Z",
+        trigger: "auto" as const,
+        tabCount: 2,
+        formDraftCount: 0,
+        scrollPositionSaved: false,
+        sizeBytes: 512,
+        checksum: "def",
+        status: "expired" as const,
+        syncStatus: "synced" as const,
+        preservedTabs: [],
+      },
+    ];
+
+    // Live Mode never pretends browser tabs were restored from web origin.
+    const liveRes = resolveRestoreSnapshotRequest({
+      snapshotId: "snap-new",
+      snapshots: sampleSnaps,
+      isLiveMode: true,
+      isRestoring: false,
+    });
+    assert.equal(liveRes.ok, true);
+    if (liveRes.ok) {
+      assert.equal(liveRes.mode, "live_extension_required");
+      assert.match(liveRes.message, /RELAY Chrome Extension/i);
+    }
+
+    // Demo Mode explicitly indicates local demo state update only.
+    const demoRes = resolveRestoreSnapshotRequest({
+      snapshotId: "snap-new",
+      snapshots: sampleSnaps,
+      isLiveMode: false,
+      isRestoring: false,
+    });
+    assert.equal(demoRes.ok, true);
+    if (demoRes.ok) {
+      assert.equal(demoRes.mode, "demo_simulated");
+      assert.match(demoRes.message, /no live Chrome tabs/i);
+    }
+
+    // Missing or expired snapshot fails cleanly.
+    const missingRes = resolveRestoreSnapshotRequest({
+      snapshotId: "snap-missing",
+      snapshots: sampleSnaps,
+      isLiveMode: true,
+      isRestoring: false,
+    });
+    assert.equal(missingRes.ok, false);
+    if (!missingRes.ok) {
+      assert.equal(missingRes.reason, "missing_or_expired");
+    }
+
+    const expiredRes = resolveRestoreSnapshotRequest({
+      snapshotId: "snap-expired",
+      snapshots: sampleSnaps,
+      isLiveMode: false,
+      isRestoring: false,
+    });
+    assert.equal(expiredRes.ok, false);
+    if (!expiredRes.ok) {
+      assert.equal(expiredRes.reason, "missing_or_expired");
+    }
+
+    // Repeated clicks while restore is active are blocked by concurrency guard.
+    const duplicateClick = resolveRestoreSnapshotRequest({
+      snapshotId: "snap-new",
+      snapshots: sampleSnaps,
+      isLiveMode: false,
+      isRestoring: true,
+    });
+    assert.equal(duplicateClick.ok, false);
+    if (!duplicateClick.ok) {
+      assert.equal(duplicateClick.reason, "already_in_progress");
+    }
+
+    // Stale selection explains fallback to Latest explicitly instead of switching silently.
+    const staleSelection = resolveTimeTravelCheckpointSelection(sampleSnaps, "snap-evicted");
+    assert.equal(staleSelection.activeEntry?.id, "snap-new");
+    assert.equal(staleSelection.isStale, true);
+    assert.equal(staleSelection.previousSelectedId, "snap-evicted");
+    assert.match(staleSelection.staleMessage ?? "", /no longer in the loaded/i);
+
+    const activeSelection = resolveTimeTravelCheckpointSelection(sampleSnaps, "snap-expired");
+    assert.equal(activeSelection.activeEntry?.id, "snap-expired");
+    assert.equal(activeSelection.isStale, false);
+    assert.equal(activeSelection.staleMessage, null);
+
+    // Actionable toasts stay visible longer than 4.2s.
+    assert.equal(getToastDurationMs("info") >= 9000, true);
+    assert.equal(getToastDurationMs("error") >= 9000, true);
+    assert.equal(getToastDurationMs("success") >= 5500, true);
+  });
+});

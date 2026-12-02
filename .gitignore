@@ -1,0 +1,24 @@
+# Dependencies
+node_modules/
+
+# Build & Framework Outputs
+dist/
+build/
+coverage/
+.next/
+out/
+*.tsbuildinfo
+
+# Local Environment Secrets (keep .env.example templates tracked)
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+
+# Python generated files
+__pycache__/
+*.py[cod]
