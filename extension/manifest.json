@@ -1,0 +1,35 @@
+{
+  "manifest_version": 3,
+  "name": "RELAY",
+  "version": "0.1.0",
+  "description": "Web State Continuity & Recovery Engine — browser capture, serialization, and automatic preservation.",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "action": {
+    "default_title": "RELAY — Continuity Extension",
+    "default_popup": "extension/src/popup/popup.html",
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "48": "icons/icon-48.png",
+      "128": "icons/icon-128.png"
+    }
+  },
+  "background": {
+    "service_worker": "extension/src/background/service-worker.js",
+    "type": "module"
+  },
+  "permissions": [
+    "tabs",
+    "storage",
+    "alarms",
+    "sessions"
+  ],
+  "externally_connectable": {
+    "matches": [
+      "http://localhost:3000/*"
+    ]
+  }
+}

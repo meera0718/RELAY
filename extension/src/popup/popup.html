@@ -1,0 +1,392 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>RELAY — Continuity Extension</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+
+<body>
+  <main class="shell">
+    <header class="header">
+      <div class="brand">
+        <svg class="brand-mark" width="24" height="24" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <rect width="24" height="24" rx="6" fill="var(--surface-elevated)" />
+          <circle cx="12" cy="12" r="7" stroke="var(--accent)" stroke-width="2.2" />
+          <circle cx="12" cy="12" r="2.6" fill="var(--accent-secondary)" />
+        </svg>
+        <div>
+          <h1 class="brand-title">RELAY</h1>
+          <p class="brand-subtitle">Your workflow. Never lost.</p>
+        </div>
+      </div>
+      <span class="version-badge">v0.1.0</span>
+    </header>
+
+    <section class="status-card" aria-label="Preservation status">
+      <div class="status-pill" id="connection-pill" data-state="info">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2" />
+          <path d="M12 8v5" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+          <circle cx="12" cy="16.5" r="1" fill="currentColor" />
+        </svg>
+        <span id="connection-label">Initializing status...</span>
+      </div>
+      <p class="status-note" id="status-message">
+        Checking browser continuity runtime state.
+      </p>
+      <div class="telemetry-rows">
+        <div class="telemetry-row">
+          <span class="telemetry-key">Last capture</span>
+          <span class="telemetry-val" id="telemetry-last-capture">Never</span>
+        </div>
+        <div class="telemetry-row">
+          <span class="telemetry-key">Last trigger</span>
+          <span class="telemetry-val" id="telemetry-trigger">—</span>
+        </div>
+        <div class="telemetry-row">
+          <span class="telemetry-key">Cloud sync</span>
+          <span class="telemetry-val" id="telemetry-cloud-sync">Not synced</span>
+        </div>
+        <div class="telemetry-row">
+          <span class="telemetry-key">Network state</span>
+          <span class="telemetry-val" id="telemetry-network-sync">Checking...</span>
+        </div>
+        <div class="telemetry-row">
+          <span class="telemetry-key">Next alarm</span>
+          <span class="telemetry-val" id="telemetry-next-alarm">Disabled</span>
+        </div>
+      </div>
+    </section>
+
+    <button type="button" id="capture-btn" class="primary-btn">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <rect x="4" y="5" width="16" height="14" rx="2" stroke="currentColor" stroke-width="2" />
+        <path d="M8 10h8M8 14h5" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+      </svg>
+      <span id="capture-btn-label">Capture Browser State</span>
+    </button>
+
+    <div id="partial-warning" class="warning-banner" role="status" hidden>
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <path d="M12 3L2 20h20L12 3z" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
+        <path d="M12 9v5m0 3.5h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+      </svg>
+      <span id="partial-message"></span>
+    </div>
+
+    <section id="result-region" class="result-card" aria-live="polite">
+      <div class="metrics-grid">
+        <div class="metric">
+          <span class="metric-label">Tabs</span>
+          <span class="metric-value" id="metric-tabs">0</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Windows</span>
+          <span class="metric-value" id="metric-windows">0</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Redacted</span>
+          <span class="metric-value" id="metric-redacted">0</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">Skipped</span>
+          <span class="metric-value" id="metric-omitted">0</span>
+        </div>
+      </div>
+      <p class="status-note" id="capture-diagnostics-note"></p>
+      <ul class="preview-list" id="tab-preview-list" aria-label="Sanitized tab preview"></ul>
+    </section>
+
+    <section id="tab-history-card" class="settings-card" aria-label="Tab opening frequency summary">
+      <div class="inline-row" style="justify-content: space-between;">
+        <h2 class="section-heading">Tab Frequency</h2>
+        <button type="button" id="open-dashboard-btn" class="mini-btn">
+          Open Dashboard
+        </button>
+      </div>
+      <div class="telemetry-rows">
+        <div class="telemetry-row">
+          <span class="telemetry-key">Total openings</span>
+          <span class="telemetry-val" id="history-total-openings">0</span>
+        </div>
+        <div class="telemetry-row">
+          <span class="telemetry-key">Most opened</span>
+          <span class="telemetry-val" id="history-top-site">No activity yet</span>
+        </div>
+      </div>
+      <ul class="preview-list" id="history-recent-list" aria-label="Recent tab openings"></ul>
+    </section>
+
+    <section id="recovery-card" class="status-card recovery-card" aria-label="Recovery recommendation" hidden>
+      <div class="status-pill" id="recovery-pill" data-state="warning">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+          <path d="M12 3L2 20h20L12 3z" stroke="currentColor" stroke-width="2" stroke-linejoin="round" />
+          <path d="M12 9v5m0 3.5h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+        </svg>
+        <span id="recovery-badge">Recovery Available</span>
+      </div>
+      <p class="status-note" id="recovery-summary"></p>
+      <p class="telemetry-val recovery-meta" id="recovery-meta"></p>
+      <div class="btn-row">
+        <button type="button" id="recovery-review-btn" class="primary-btn">
+          Review &amp; Restore
+        </button>
+        <button type="button" id="recovery-dismiss-btn" class="secondary-btn">
+          Dismiss
+        </button>
+      </div>
+      <p class="status-note recovery-feedback" id="recovery-feedback" role="alert" hidden></p>
+      <div id="recovery-inline-preview" class="preview-panel" hidden>
+        <p class="status-note" id="recovery-preview-summary"></p>
+        <ul class="preview-list" id="recovery-preview-list" aria-label="Recovery preview tabs"></ul>
+        <div class="btn-row">
+          <button type="button" id="recovery-confirm-restore-btn" class="primary-btn">
+            Confirm &amp; Restore Tabs
+          </button>
+          <button type="button" id="recovery-cancel-preview-btn" class="secondary-btn">
+            Close Preview
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <section id="conflicts-card" class="settings-card conflict-card" aria-label="Conflict resolution" hidden>
+      <h2 class="section-heading">Sync Conflicts (<span id="conflict-open-count">0</span>)</h2>
+      <ul class="preview-list" id="conflict-list" aria-label="Open sync conflicts"></ul>
+      <div id="conflict-confirm-panel" class="preview-panel" hidden>
+        <p class="status-note" id="conflict-confirm-text"></p>
+        <div class="btn-row">
+          <button type="button" id="conflict-confirm-btn" class="primary-btn">
+            Confirm Resolution
+          </button>
+          <button type="button" id="conflict-cancel-btn" class="secondary-btn">
+            Cancel
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <section id="cloud-sync-card" class="settings-card" aria-label="Cloud synchronization and account">
+      <h2 class="section-heading">Cloud Sync &amp; Account</h2>
+      <div class="status-pill" id="cloud-auth-pill" data-state="info">
+        <span id="cloud-auth-label">Disconnected</span>
+      </div>
+      <div class="telemetry-rows">
+        <div class="telemetry-row">
+          <span class="telemetry-key">Account</span>
+          <span class="telemetry-val" id="cloud-account-email">Not signed in</span>
+        </div>
+        <div class="telemetry-row">
+          <span class="telemetry-key">Sync status</span>
+          <span class="telemetry-val" id="cloud-sync-state">idle</span>
+        </div>
+        <div class="telemetry-row">
+          <span class="telemetry-key">Last full sync</span>
+          <span class="telemetry-val" id="cloud-last-sync">Never</span>
+        </div>
+        <div class="telemetry-row">
+          <span class="telemetry-key">Remote snapshots</span>
+          <span class="telemetry-val" id="cloud-remote-count">0</span>
+        </div>
+        <div class="telemetry-row">
+          <span class="telemetry-key">Last sync error</span>
+          <span class="telemetry-val" id="cloud-last-error">None</span>
+        </div>
+      </div>
+
+      <div id="auth-connect-form" class="preview-panel">
+        <label class="field-row" for="auth-mode-select">
+          <span>Sign-in mode</span>
+          <select id="auth-mode-select" class="interval-select">
+            <option value="credentials">Email &amp; Password</option>
+            <option value="token">Bearer Token</option>
+          </select>
+        </label>
+        <input type="url" id="auth-api-url" class="text-input" value="http://localhost:4000"
+          placeholder="Backend API URL (http://localhost:4000)" aria-label="Backend API URL" />
+        <input type="text" id="auth-device-label" class="text-input" placeholder="Device label (e.g. Work Laptop)"
+          aria-label="Device label" />
+        <div id="auth-credentials-fields" class="stack-fields">
+          <input type="email" id="auth-email" class="text-input" placeholder="Email address"
+            aria-label="Email address" />
+          <input type="password" id="auth-password" class="text-input" placeholder="Password (never stored locally)"
+            aria-label="Password" />
+        </div>
+        <div id="auth-token-fields" class="stack-fields" hidden>
+          <input type="password" id="auth-access-token" class="text-input" placeholder="Supabase JWT access token"
+            aria-label="Access token" />
+        </div>
+        <button type="button" id="auth-connect-btn" class="primary-btn">
+          Connect &amp; Register Device
+        </button>
+      </div>
+
+      <div id="auth-connected-controls" class="btn-row" hidden>
+        <button type="button" id="sync-now-btn" class="primary-btn">
+          Sync Now
+        </button>
+        <button type="button" id="auth-disconnect-btn" class="secondary-btn">
+          Disconnect
+        </button>
+      </div>
+    </section>
+
+    <section id="devices-card" class="settings-card" aria-label="Cross-device continuity">
+      <h2 class="section-heading">Connected Devices</h2>
+      <div class="telemetry-rows">
+        <div class="telemetry-row">
+          <span class="telemetry-key">Current device</span>
+          <span class="telemetry-val" id="current-device-label">Unregistered</span>
+        </div>
+      </div>
+      <div id="rename-device-row" class="inline-row">
+        <input type="text" id="rename-device-input" class="text-input" placeholder="New device display name"
+          aria-label="New device display name" />
+        <button type="button" id="rename-device-btn" class="secondary-btn compact-btn">
+          Rename
+        </button>
+      </div>
+      <button type="button" id="rotate-device-btn" class="secondary-btn" hidden>
+        Reset Revoked Device Identity
+      </button>
+      <ul class="preview-list" id="device-list" aria-label="Registered devices"></ul>
+      <label class="field-row" for="remote-snapshot-select">
+        <span>Remote point</span>
+        <select id="remote-snapshot-select" class="interval-select restore-select">
+          <option value="">No remote snapshots</option>
+        </select>
+      </label>
+      <button type="button" id="preview-remote-restore-btn" class="secondary-btn">
+        Download &amp; Preview Remote
+      </button>
+    </section>
+
+    <section id="restore-card" class="settings-card" aria-label="Session restoration">
+      <h2 class="section-heading">Session Restoration</h2>
+      <label class="field-row" for="restore-snapshot-select">
+        <span>Snapshot</span>
+        <select id="restore-snapshot-select" class="interval-select restore-select">
+          <option value="">No local snapshots</option>
+        </select>
+      </label>
+      <label class="field-row" for="restore-mode-select">
+        <span>Mode</span>
+        <select id="restore-mode-select" class="interval-select">
+          <option value="new_window">New window</option>
+          <option value="full_snapshot">Full snapshot</option>
+          <option value="missing_tabs_only">Missing tabs only</option>
+        </select>
+      </label>
+      <button type="button" id="preview-restore-btn" class="secondary-btn">
+        Preview Restore
+      </button>
+      <div id="restore-preview-panel" class="preview-panel" hidden>
+        <p class="status-note" id="restore-preview-summary"></p>
+        <ul class="preview-list" id="restore-preview-list" aria-label="Restore preview tabs"></ul>
+        <div class="btn-row">
+          <button type="button" id="confirm-restore-btn" class="primary-btn">
+            Confirm &amp; Restore Tabs
+          </button>
+          <button type="button" id="cancel-restore-btn" class="secondary-btn">
+            Cancel
+          </button>
+        </div>
+      </div>
+      <div id="restore-report-banner" class="report-banner" role="status" hidden>
+        <span id="restore-report-text"></span>
+      </div>
+    </section>
+
+    <section id="storage-card" class="settings-card" aria-label="Local storage and offline queue">
+      <h2 class="section-heading">Local Storage &amp; Queue</h2>
+      <div class="telemetry-rows">
+        <div class="telemetry-row">
+          <span class="telemetry-key">Local snapshots</span>
+          <span class="telemetry-val" id="storage-snapshots">0</span>
+        </div>
+        <div class="telemetry-row">
+          <span class="telemetry-key">Storage usage</span>
+          <span class="telemetry-val" id="storage-bytes">0 B (healthy)</span>
+        </div>
+        <div class="telemetry-row">
+          <span class="telemetry-key">Queue pending</span>
+          <span class="telemetry-val" id="storage-pending">0</span>
+        </div>
+        <div class="telemetry-row">
+          <span class="telemetry-key">Auth paused / Failed</span>
+          <span class="telemetry-val" id="storage-paused">0</span>
+        </div>
+      </div>
+      <button type="button" id="retry-outbox-btn" class="secondary-btn">
+        Retry Queue
+      </button>
+      <p class="status-note" id="retry-outbox-feedback" aria-live="polite">No pending uploads</p>
+    </section>
+
+    <section class="settings-card" aria-label="Automatic preservation settings">
+      <h2 class="section-heading">Automatic Preservation</h2>
+      <label class="toggle-row" for="toggle-periodic">
+        <span>Periodic alarm preservation</span>
+        <input type="checkbox" id="toggle-periodic" />
+      </label>
+      <label class="field-row" for="select-interval">
+        <span>Interval (minutes)</span>
+        <select id="select-interval" class="interval-select">
+          <option value="1">1 min</option>
+          <option value="5">5 min</option>
+          <option value="15">15 min</option>
+          <option value="30">30 min</option>
+          <option value="60">60 min</option>
+        </select>
+      </label>
+      <label class="toggle-row" for="toggle-events">
+        <span>Event-driven capture (tabs/windows)</span>
+        <input type="checkbox" id="toggle-events" />
+      </label>
+      <label class="toggle-row" for="toggle-youtube">
+        <span>YouTube tab workflow metadata</span>
+        <input type="checkbox" id="toggle-youtube" />
+      </label>
+      <label class="toggle-row" for="toggle-monitoring">
+        <span>Device health heartbeat (opt-in)</span>
+        <input type="checkbox" id="toggle-monitoring" />
+      </label>
+      <label class="toggle-row" for="toggle-tab-history">
+        <span>Tab opening frequency tracker</span>
+        <input type="checkbox" id="toggle-tab-history" />
+      </label>
+      <label class="field-row" for="select-retention">
+        <span>Local retention limit</span>
+        <select id="select-retention" class="interval-select">
+          <option value="25">25 snaps</option>
+          <option value="50">50 snaps</option>
+          <option value="100">100 snaps</option>
+          <option value="200">200 snaps</option>
+        </select>
+      </label>
+      <div class="btn-row">
+        <button type="button" id="save-settings-btn" class="secondary-btn">
+          Save Settings
+        </button>
+        <button type="button" id="clear-tab-history-btn" class="secondary-btn">
+          Clear History
+        </button>
+      </div>
+    </section>
+
+    <div id="error-banner" class="error-banner" role="alert" hidden>
+      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+        <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2" />
+        <path d="M12 8v4m0 4h.01" stroke="currentColor" stroke-width="2" stroke-linecap="round" />
+      </svg>
+      <span id="error-message"></span>
+    </div>
+  </main>
+
+  <script type="module" src="popup.js"></script>
+</body>
+
+</html>
