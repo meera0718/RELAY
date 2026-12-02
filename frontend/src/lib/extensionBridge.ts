@@ -231,31 +231,45 @@ export function computeAuthoritativeOutboxCounts(
   };
 }
 
+function parseValidNonNegativeCount(value: unknown): number | null {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    return null;
+  }
+  return Math.trunc(value);
+}
+
 export function resolveDashboardRemoteSnapshotCount(input: {
   isLiveMode: boolean;
   liveWorkspaceSnapshotCount: number;
   liveWorkspaceTotalCount?: number | null;
   extensionRemoteSnapshotCount?: number | null;
 }): number {
-  const extCount =
-    typeof input.extensionRemoteSnapshotCount === "number" &&
-    Number.isFinite(input.extensionRemoteSnapshotCount) &&
-    input.extensionRemoteSnapshotCount > 0
-      ? Math.trunc(input.extensionRemoteSnapshotCount)
-      : 0;
+  const extCount = parseValidNonNegativeCount(input.extensionRemoteSnapshotCount);
 
   if (input.isLiveMode) {
-    const totalCount =
-      typeof input.liveWorkspaceTotalCount === "number" &&
-      Number.isFinite(input.liveWorkspaceTotalCount) &&
-      input.liveWorkspaceTotalCount > 0
-        ? Math.trunc(input.liveWorkspaceTotalCount)
-        : 0;
-    const liveMax = Math.max(totalCount, input.liveWorkspaceSnapshotCount);
-    return liveMax > 0 ? Math.max(liveMax, extCount) : extCount;
+    const backendTotal = parseValidNonNegativeCount(input.liveWorkspaceTotalCount);
+    const loadedCount = parseValidNonNegativeCount(
+      input.liveWorkspaceSnapshotCount,
+    );
+
+    // Authoritative backend totalCount wins over extension remote count.
+    if (backendTotal !== null) {
+      if (loadedCount !== null && loadedCount > backendTotal) {
+        return loadedCount;
+      }
+      return backendTotal;
+    }
+
+    // Fall back to loaded workspace snapshots when backend total is unavailable.
+    if (loadedCount !== null && loadedCount > 0) {
+      return loadedCount;
+    }
+
+    // Use extension remote count only when backend counts are unavailable.
+    return extCount ?? 0;
   }
 
-  return extCount;
+  return extCount ?? 0;
 }
 
 export interface DashboardUploadQueueCounts {
@@ -305,6 +319,257 @@ export function deriveDashboardUploadQueueCounts(input: {
     ).length,
     failedCount: input.activities.filter((a) => a.status === "failed").length,
     syncedCount: syncedFromActivities,
+  };
+}
+
+export function reconcileCaptureActivitiesWithSnapshots<
+  TActivity extends {
+    category: string;
+    status: string;
+    snapshotId?: string;
+    workspaceId?: string;
+    errorMessage?: string;
+  },
+  TSnapshot extends {
+    id: string;
+    workspaceId?: string;
+    syncStatus: string;
+  },
+>(
+  activities: ReadonlyArray<TActivity>,
+  snapshots: ReadonlyArray<TSnapshot>,
+): TActivity[] {
+  const snapshotsById = new Map<string, TSnapshot>();
+  for (const snapshot of snapshots) {
+    if (snapshot && typeof snapshot.id === "string" && snapshot.id.length > 0) {
+      snapshotsById.set(snapshot.id, snapshot);
+    }
+  }
+
+  return activities.map((activity) => {
+    if (
+      activity.category !== "capture" ||
+      (activity.status !== "pending" && activity.status !== "syncing") ||
+      (typeof activity.errorMessage === "string" &&
+        activity.errorMessage.trim().length > 0) ||
+      typeof activity.snapshotId !== "string" ||
+      activity.snapshotId.length === 0
+    ) {
+      return { ...activity };
+    }
+
+    const matchingSnapshot = snapshotsById.get(activity.snapshotId);
+    if (
+      !matchingSnapshot ||
+      matchingSnapshot.syncStatus !== "synced" ||
+      (activity.workspaceId &&
+        matchingSnapshot.workspaceId &&
+        activity.workspaceId !== matchingSnapshot.workspaceId)
+    ) {
+      return { ...activity };
+    }
+
+    return {
+      ...activity,
+      status: "synced",
+    };
+  });
+}
+
+export function resolveDashboardSavedSnapshotCount(input: {
+  isLiveMode: boolean;
+  liveWorkspaceSnapshotCount: number;
+  liveWorkspaceTotalCount?: number | null;
+  extensionRemoteSnapshotCount?: number | null;
+}): number {
+  if (!input.isLiveMode) {
+    return parseValidNonNegativeCount(input.liveWorkspaceSnapshotCount) ?? 0;
+  }
+  return resolveDashboardRemoteSnapshotCount(input);
+}
+
+export function resolveDashboardNetworkStatusLabel(input: {
+  browserOnline: boolean;
+  isLiveMode: boolean;
+  isSyncing: boolean;
+  liveLoading: boolean;
+  liveError: string | null;
+  extensionBridge: ExtensionBridgeResult | null;
+  pendingSyncCount: number;
+}): string | undefined {
+  if (!input.browserOnline) {
+    return "Offline — saving locally";
+  }
+  if (input.isSyncing || input.liveLoading) {
+    return "Synchronizing...";
+  }
+  if (input.isLiveMode && input.liveError) {
+    return "Sync failed";
+  }
+  if (
+    input.extensionBridge?.connected &&
+    input.extensionBridge.telemetry.networkSyncStatus
+  ) {
+    return input.extensionBridge.telemetry.networkSyncStatus.label;
+  }
+  if (input.isLiveMode) {
+    return input.pendingSyncCount > 0
+      ? "Online with pending changes"
+      : "Online and synced";
+  }
+  return undefined;
+}
+
+export interface DashboardExtensionStripState {
+  localSnapshotsDisplay: string;
+  localSnapshotsAvailable: boolean;
+  pendingQueueDisplay: string;
+  pendingQueueAvailable: boolean;
+  pendingQueueTooltip: string;
+  pendingQueueShortStatus: string;
+}
+
+export function deriveDashboardExtensionStripState(input: {
+  isLiveMode: boolean;
+  extensionBridge: ExtensionBridgeResult | null;
+  demoSavedSnapshotsCount: number;
+  demoPendingCount: number;
+  demoFailedCount: number;
+}): DashboardExtensionStripState {
+  if (input.extensionBridge?.connected) {
+    const outbox = computeAuthoritativeOutboxCounts(
+      input.extensionBridge.telemetry.outbox,
+    );
+    return {
+      localSnapshotsDisplay: String(
+        input.extensionBridge.telemetry.storageUsage.snapshotCount,
+      ),
+      localSnapshotsAvailable: true,
+      pendingQueueDisplay: String(outbox.totalActionableCount),
+      pendingQueueAvailable: true,
+      pendingQueueTooltip: `${outbox.activePendingCount} pending/retry, ${outbox.pausedOrFailedCount} failed/auth-paused`,
+      pendingQueueShortStatus:
+        outbox.pausedOrFailedCount > 0
+          ? `${outbox.pausedOrFailedCount} Failed`
+          : outbox.activePendingCount > 0
+            ? "Queued"
+            : "Queue clear",
+    };
+  }
+
+  if (!input.isLiveMode) {
+    const totalDemoPending = input.demoPendingCount + input.demoFailedCount;
+    return {
+      localSnapshotsDisplay: String(input.demoSavedSnapshotsCount),
+      localSnapshotsAvailable: true,
+      pendingQueueDisplay: String(totalDemoPending),
+      pendingQueueAvailable: true,
+      pendingQueueTooltip: "Demo upload queue in browser memory",
+      pendingQueueShortStatus:
+        input.demoFailedCount > 0
+          ? `${input.demoFailedCount} Failed`
+          : input.demoPendingCount > 0
+            ? "Queued"
+            : "Up to Date",
+    };
+  }
+
+  const reason = input.extensionBridge?.reason;
+  if (reason === "missing_extension_id" || reason === "invalid_extension_id") {
+    return {
+      localSnapshotsDisplay: "—",
+      localSnapshotsAvailable: false,
+      pendingQueueDisplay: "— (Ext ID unset)",
+      pendingQueueAvailable: false,
+      pendingQueueTooltip:
+        "Configure the RELAY Chrome Extension ID in Settings to inspect local queue & IndexedDB snapshots.",
+      pendingQueueShortStatus: "Set Ext ID",
+    };
+  }
+
+  if (reason === "not_installed" || reason === "not_chrome_browser") {
+    return {
+      localSnapshotsDisplay: "—",
+      localSnapshotsAvailable: false,
+      pendingQueueDisplay: "— (Ext unreachable)",
+      pendingQueueAvailable: false,
+      pendingQueueTooltip:
+        input.extensionBridge?.message ??
+        "RELAY Chrome extension was not detected in this browser profile.",
+      pendingQueueShortStatus: "Ext unreachable",
+    };
+  }
+
+  if (reason === "permission_denied") {
+    return {
+      localSnapshotsDisplay: "—",
+      localSnapshotsAvailable: false,
+      pendingQueueDisplay: "— (Origin blocked)",
+      pendingQueueAvailable: false,
+      pendingQueueTooltip:
+        input.extensionBridge?.message ??
+        "Extension blocked messaging from this dashboard origin.",
+      pendingQueueShortStatus: "Origin blocked",
+    };
+  }
+
+  return {
+    localSnapshotsDisplay: "—",
+    localSnapshotsAvailable: false,
+    pendingQueueDisplay: "— (Ext offline)",
+    pendingQueueAvailable: false,
+    pendingQueueTooltip:
+      input.extensionBridge?.message ??
+      "Connect Chrome extension to inspect active upload outbox and local IndexedDB snapshots.",
+    pendingQueueShortStatus: "Ext offline",
+  };
+}
+
+export interface HeroPresentation {
+  statusLabel: string;
+  showDemoNotice: boolean;
+  offlineSummary: string;
+  syncTimePrefix: string;
+  effectiveSyncAt: string | null;
+}
+
+export function resolveHeroPresentation(input: {
+  isLiveMode: boolean;
+  workspaceName: string;
+  connectionStatus: "online" | "offline";
+  networkStatusLabel?: string;
+  demoLastSyncAt: string | null;
+  liveLastRefreshedAt: string | null;
+  extensionLastSyncAt?: string | null;
+}): HeroPresentation {
+  if (input.isLiveMode) {
+    const confirmedExtSyncAt =
+      typeof input.extensionLastSyncAt === "string" &&
+      input.extensionLastSyncAt.trim().length > 0
+        ? input.extensionLastSyncAt
+        : null;
+    return {
+      statusLabel:
+        input.networkStatusLabel ??
+        (input.connectionStatus === "online"
+          ? "Online and synced"
+          : "Offline — saving locally"),
+      showDemoNotice: false,
+      offlineSummary: `Offline mode is active in ${input.workspaceName}. Browser captures remain preserved locally until reconnection.`,
+      syncTimePrefix: confirmedExtSyncAt
+        ? "Last cloud sync:"
+        : "Dashboard refreshed:",
+      effectiveSyncAt: confirmedExtSyncAt ?? input.liveLastRefreshedAt ?? null,
+    };
+  }
+
+  return {
+    statusLabel:
+      input.connectionStatus === "online" ? "Online (Demo)" : "Offline (Demo)",
+    showDemoNotice: true,
+    offlineSummary: `Simulated offline mode is active in ${input.workspaceName}. Captures are staged in local demo memory until reconnection.`,
+    syncTimePrefix: "Last demo sync:",
+    effectiveSyncAt: input.demoLastSyncAt,
   };
 }
 

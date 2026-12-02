@@ -42,6 +42,7 @@ export interface SessionsViewProps {
   workspace: Workspace;
   sessions: Session[];
   snapshots: Snapshot[];
+  isLiveMode?: boolean;
   globalSearchQuery?: string;
   onInspectSession: (sessionId: string) => void;
   onRestoreSession: (sessionId: string, snapshotId?: string) => void;
@@ -53,6 +54,7 @@ export function SessionsView({
   workspace,
   sessions,
   snapshots,
+  isLiveMode = false,
   globalSearchQuery = "",
   onInspectSession,
   onRestoreSession,
@@ -130,7 +132,7 @@ export function SessionsView({
             .
           </p>
         </div>
-        <DemoNotice compact />
+        {!isLiveMode ? <DemoNotice compact /> : null}
       </div>
 
       {/* Session summary metrics */}

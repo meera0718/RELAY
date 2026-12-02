@@ -23,6 +23,9 @@ import {
   deriveDashboardUploadQueueCounts,
   loadLocalTabHistoryPreferences,
   probeRelayExtension,
+  reconcileCaptureActivitiesWithSnapshots,
+  resolveDashboardNetworkStatusLabel,
+  resolveDashboardSavedSnapshotCount,
   saveLocalTabHistoryPreferences,
   validateChromeExtensionId,
   type ExtensionBridgeResult,
@@ -659,7 +662,7 @@ export function DashboardShell({
   const [liveActiveWorkspaceId, setLiveActiveWorkspaceId] = useState<string>("");
   const [liveSessions, setLiveSessions] = useState<Session[]>([]);
   const [liveSnapshots, setLiveSnapshots] = useState<Snapshot[]>([]);
-  const [liveRemoteSnapshotTotal, setLiveRemoteSnapshotTotal] = useState<number>(0);
+  const [liveRemoteSnapshotTotal, setLiveRemoteSnapshotTotal] = useState<number | null>(null);
   const [liveRecoveryPoints, setLiveRecoveryPoints] = useState<RecoveryPoint[]>([]);
   const [liveActivities, setLiveActivities] = useState<SyncActivity[]>([]);
   const [liveDevices, setLiveDevices] = useState<LiveDeviceDto[]>([]);
@@ -871,6 +874,7 @@ export function DashboardShell({
           if (!chosenWorkspace) {
             setLiveSessions((prev) => (prev.length === 0 ? prev : []));
             setLiveSnapshots((prev) => (prev.length === 0 ? prev : []));
+            setLiveRemoteSnapshotTotal(null);
             setLiveRecoveryPoints((prev) => (prev.length === 0 ? prev : []));
             setLiveActivities((prev) => (prev.length === 0 ? prev : []));
             setLiveConflicts((prev) => (prev.length === 0 ? prev : []));
@@ -1176,6 +1180,17 @@ export function DashboardShell({
     [isLiveMode, liveActivities, state.syncActivities, activeWorkspace.id],
   );
 
+  const reconciledWorkspaceActivities = useMemo(
+    () =>
+      isLiveMode
+        ? reconcileCaptureActivitiesWithSnapshots(
+            workspaceActivities,
+            workspaceSnapshots,
+          )
+        : workspaceActivities,
+    [isLiveMode, workspaceActivities, workspaceSnapshots],
+  );
+
   const workspaceNotifications = useMemo(
     () =>
       isLiveMode
@@ -1299,13 +1314,20 @@ export function DashboardShell({
     const interruptedSessionsCount = workspaceSessions.filter(
       (s) => s.status === "interrupted",
     ).length;
-    const savedSnapshotsCount = workspaceSnapshots.length;
+    const savedSnapshotsCount = resolveDashboardSavedSnapshotCount({
+      isLiveMode,
+      liveWorkspaceSnapshotCount: workspaceSnapshots.length,
+      liveWorkspaceTotalCount: liveRemoteSnapshotTotal,
+      extensionRemoteSnapshotCount: extensionBridge?.connected
+        ? extensionBridge.telemetry.remoteSnapshotCount
+        : undefined,
+    });
     const queueCounts = deriveDashboardUploadQueueCounts({
       isLiveMode,
       extensionTelemetry: extensionBridge?.connected
         ? extensionBridge.telemetry
         : null,
-      activities: workspaceActivities,
+      activities: reconciledWorkspaceActivities,
     });
     const pendingSyncCount = queueCounts.pendingCount;
     const failedSyncCount = queueCounts.failedCount;
@@ -1339,16 +1361,23 @@ export function DashboardShell({
       recoveryHealthPercent,
       latestCaptureAt,
     };
-  }, [workspaceSessions, workspaceSnapshots, workspaceActivities, extensionBridge, isLiveMode]);
+  }, [
+    workspaceSessions,
+    workspaceSnapshots,
+    reconciledWorkspaceActivities,
+    extensionBridge,
+    isLiveMode,
+    liveRemoteSnapshotTotal,
+  ]);
 
   // Overview-scoped global search filtering (dedicated views combine globalSearchQuery + local filters themselves)
   const overviewFilteredActivities = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) {
-      return workspaceActivities;
+      return reconciledWorkspaceActivities;
     }
     const sessionsById = new Map(workspaceSessions.map((s) => [s.id, s]));
-    return workspaceActivities.filter((item) => {
+    return reconciledWorkspaceActivities.filter((item) => {
       const session = item.sessionId ? sessionsById.get(item.sessionId) : undefined;
       return [
         item.title,
@@ -1361,7 +1390,7 @@ export function DashboardShell({
         .toLowerCase()
         .includes(q);
     });
-  }, [workspaceActivities, workspaceSessions, searchQuery]);
+  }, [reconciledWorkspaceActivities, workspaceSessions, searchQuery]);
 
   const overviewFilteredSnapshots = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -2037,7 +2066,7 @@ export function DashboardShell({
     initialUserLoadedRef.current = null;
     setLiveSession(null);
     setLivePreferences(null);
-    setLiveRemoteSnapshotTotal(0);
+    setLiveRemoteSnapshotTotal(null);
     setLiveLastSyncedAt(null);
     setRuntimeMode("demo");
     setLiveError(null);
@@ -2100,6 +2129,28 @@ export function DashboardShell({
     );
   }, [pushToast]);
 
+  const dashboardNetworkStatusLabel = useMemo(
+    () =>
+      resolveDashboardNetworkStatusLabel({
+        browserOnline,
+        isLiveMode,
+        isSyncing,
+        liveLoading,
+        liveError,
+        extensionBridge,
+        pendingSyncCount: metrics.pendingSyncCount,
+      }),
+    [
+      browserOnline,
+      isLiveMode,
+      isSyncing,
+      liveLoading,
+      liveError,
+      extensionBridge,
+      metrics.pendingSyncCount,
+    ],
+  );
+
   const renderActiveSection = () => {
     switch (activeSection) {
       case "overview":
@@ -2108,8 +2159,11 @@ export function DashboardShell({
             <HeroSection
               workspace={activeWorkspace}
               metrics={metrics}
-              connectionStatus={state.connectionStatus}
-              lastSyncAt={state.lastSyncAt}
+              connectionStatus={!browserOnline || (isLiveMode && liveError) ? "offline" : state.connectionStatus}
+              lastSyncAt={isLiveMode ? liveLastSyncedAt : state.lastSyncAt}
+              extensionLastSyncAt={extensionBridge?.connected ? extensionBridge.telemetry.sync.lastSyncAt : null}
+              isLiveMode={isLiveMode}
+              networkStatusLabel={dashboardNetworkStatusLabel}
               isCapturing={isCapturing}
               onCaptureState={() => setModalState({ type: "capture" })}
               onNavigateSessions={() => setActiveSection("sessions")}
@@ -2117,28 +2171,14 @@ export function DashboardShell({
 
             <StatsGrid
               metrics={metrics}
-              remoteSnapshotTotal={isLiveMode ? liveRemoteSnapshotTotal : undefined}
+              remoteSnapshotTotal={isLiveMode && liveRemoteSnapshotTotal !== null ? liveRemoteSnapshotTotal : undefined}
               connectionStatus={!browserOnline ? "offline" : isLiveMode && liveError ? "offline" : state.connectionStatus}
               extensionBridge={extensionBridge}
               browserOnline={browserOnline}
               isLiveMode={isLiveMode}
               lastSyncAt={isLiveMode ? liveLastSyncedAt : state.lastSyncAt}
               lastSyncError={liveError ?? (extensionBridge?.connected ? extensionBridge.telemetry.lastSyncError ?? extensionBridge.telemetry.outbox.lastErrorMessage ?? null : null)}
-              networkStatusLabel={
-                !browserOnline
-                  ? "Offline — saving locally"
-                  : isSyncing || liveLoading
-                    ? "Synchronizing..."
-                    : extensionBridge?.connected && extensionBridge.telemetry.networkSyncStatus
-                      ? extensionBridge.telemetry.networkSyncStatus.label
-                      : liveError
-                        ? "Sync failed"
-                        : isLiveMode
-                          ? metrics.pendingSyncCount > 0
-                            ? "Online with pending changes"
-                            : "Online and synced"
-                          : undefined
-              }
+              networkStatusLabel={dashboardNetworkStatusLabel}
               onNavigateSection={setActiveSection}
             />
 
@@ -2170,9 +2210,10 @@ export function DashboardShell({
             <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
               <div className="lg:col-span-5">
                 <SyncActivityPanel
-                  activities={workspaceActivities}
+                  activities={reconciledWorkspaceActivities}
                   connectionStatus={!browserOnline || (isLiveMode && liveError) ? "offline" : state.connectionStatus}
                   lastSyncAt={isLiveMode ? liveLastSyncedAt : state.lastSyncAt}
+                  extensionBridge={extensionBridge}
                   isSyncing={isSyncing || liveLoading}
                   isLiveMode={isLiveMode}
                   onRetrySync={handleRetrySync}
@@ -2206,6 +2247,7 @@ export function DashboardShell({
             workspace={activeWorkspace}
             sessions={workspaceSessions}
             snapshots={workspaceSnapshots}
+            isLiveMode={isLiveMode}
             globalSearchQuery={searchQuery}
             onInspectSession={(sessionId) =>
               setModalState({ type: "inspect-session", sessionId })
@@ -2250,7 +2292,7 @@ export function DashboardShell({
             recoveryPoints={workspaceRecoveryPoints}
             sessions={workspaceSessions}
             snapshots={workspaceSnapshots}
-            activities={workspaceActivities}
+            activities={reconciledWorkspaceActivities}
             globalSearchQuery={searchQuery}
             isLiveMode={isLiveMode}
             intelligence={intelligenceReport}
@@ -2293,29 +2335,15 @@ export function DashboardShell({
         return (
           <SyncActivityView
             workspace={activeWorkspace}
-            activities={workspaceActivities}
+            activities={reconciledWorkspaceActivities}
             sessions={workspaceSessions}
             snapshots={workspaceSnapshots}
-            remoteSnapshotTotal={isLiveMode ? liveRemoteSnapshotTotal : undefined}
+            remoteSnapshotTotal={isLiveMode && liveRemoteSnapshotTotal !== null ? liveRemoteSnapshotTotal : undefined}
             connectionStatus={!browserOnline || (isLiveMode && liveError) ? "offline" : state.connectionStatus}
             lastSyncAt={isLiveMode ? liveLastSyncedAt : state.lastSyncAt}
             isSyncing={isSyncing || liveLoading}
             isLiveMode={isLiveMode}
-            networkStatusLabel={
-              !browserOnline
-                ? "Offline — saving locally"
-                : isSyncing || liveLoading
-                  ? "Synchronizing..."
-                  : extensionBridge?.connected && extensionBridge.telemetry.networkSyncStatus
-                    ? extensionBridge.telemetry.networkSyncStatus.label
-                    : liveError
-                      ? "Sync failed"
-                      : isLiveMode
-                        ? metrics.pendingSyncCount > 0
-                          ? "Online with pending changes"
-                          : "Online and synced"
-                        : undefined
-            }
+            networkStatusLabel={dashboardNetworkStatusLabel}
             lastSyncError={liveError ?? (extensionBridge?.connected ? extensionBridge.telemetry.lastSyncError ?? extensionBridge.telemetry.outbox.lastErrorMessage ?? null : null)}
             devices={isLiveMode ? liveDevices : []}
             extensionBridge={extensionBridge}
@@ -2390,21 +2418,7 @@ export function DashboardShell({
           onSearchChange={setSearchQuery}
           connectionStatus={!browserOnline || (isLiveMode && liveError) ? "offline" : state.connectionStatus}
           isLiveMode={isLiveMode}
-          connectionLabel={
-            !browserOnline
-              ? "Offline — saving locally"
-              : isLiveMode
-                ? isSyncing || liveLoading
-                  ? "Synchronizing..."
-                  : extensionBridge?.connected && extensionBridge.telemetry.networkSyncStatus
-                    ? extensionBridge.telemetry.networkSyncStatus.label
-                    : liveError
-                      ? "Sync failed"
-                      : metrics.pendingSyncCount > 0
-                        ? "Online with pending changes"
-                        : "Online and synced"
-                : undefined
-          }
+          connectionLabel={dashboardNetworkStatusLabel}
           onToggleConnection={isLiveMode ? undefined : handleToggleConnection}
           notifications={workspaceNotifications}
           onMarkNotificationRead={(notificationId) =>

@@ -7,6 +7,10 @@ import {
   XCircle,
 } from "lucide-react";
 import { EmptyState, StatusBadge } from "./StatusPrimitives";
+import {
+  deriveDashboardUploadQueueCounts,
+  type ExtensionBridgeResult,
+} from "@/lib/extensionBridge";
 import type { ConnectionStatus, SyncActivity } from "./types";
 
 function formatShortUtc(isoString: string | null): string {
@@ -24,6 +28,7 @@ export interface SyncActivityPanelProps {
   activities: SyncActivity[];
   connectionStatus: ConnectionStatus;
   lastSyncAt: string | null;
+  extensionBridge?: ExtensionBridgeResult | null;
   isSyncing?: boolean;
   isLiveMode?: boolean;
   maxItems?: number;
@@ -35,17 +40,24 @@ export function SyncActivityPanel({
   activities,
   connectionStatus,
   lastSyncAt,
+  extensionBridge = null,
   isSyncing = false,
   isLiveMode = false,
   maxItems = 4,
   onRetrySync,
   onViewSyncActivity,
 }: SyncActivityPanelProps) {
-  const syncedCount = activities.filter((item) => item.status === "synced").length;
-  const pendingCount = activities.filter(
-    (item) => item.status === "pending" || item.status === "syncing",
-  ).length;
-  const failedCount = activities.filter((item) => item.status === "failed").length;
+  const queueCounts = deriveDashboardUploadQueueCounts({
+    isLiveMode,
+    extensionTelemetry: extensionBridge?.connected
+      ? extensionBridge.telemetry
+      : null,
+    activities,
+  });
+  const syncedCount = queueCounts.syncedCount;
+  const pendingCount = queueCounts.pendingCount;
+  const failedCount = queueCounts.failedCount;
+  const queueUnavailable = queueCounts.source === "extension_disconnected";
 
   const recentSyncEvents = [...activities]
     .sort((a, b) => Date.parse(b.timestamp) - Date.parse(a.timestamp))
@@ -54,9 +66,11 @@ export function SyncActivityPanel({
   const syncSituationLabel = isLiveMode
     ? connectionStatus === "offline"
       ? "Offline — local extension captures remain queued until connectivity returns."
-      : failedCount > 0 || pendingCount > 0
-        ? `Live Supabase connected — ${pendingCount} pending and ${failedCount} failed operation(s).`
-        : "Online and synced — live Supabase continuity active."
+      : queueUnavailable
+        ? `Live Supabase connected — extension telemetry unavailable (${syncedCount} synced history event(s)).`
+        : failedCount > 0 || pendingCount > 0
+          ? `Live Supabase connected — ${pendingCount} pending and ${failedCount} failed extension upload(s).`
+          : "Online and synced — live Supabase continuity active."
     : connectionStatus === "offline"
       ? "Simulated offline mode active — queued deltas wait for reconnection."
       : failedCount > 0 || pendingCount > 0
@@ -126,11 +140,17 @@ export function SyncActivityPanel({
               aria-hidden="true"
               className="text-warning"
             />
-            <span>Pending</span>
+            <span>{isLiveMode ? "Pending Queue" : "Pending"}</span>
           </div>
-          <p className="mt-1 font-mono text-lg font-semibold tabular-nums text-foreground">
-            {pendingCount}
+          <p
+            className="mt-1 font-mono text-lg font-semibold tabular-nums text-foreground"
+            title={queueUnavailable ? "Connect Chrome extension to inspect active upload outbox" : undefined}
+          >
+            {queueUnavailable ? "—" : pendingCount}
           </p>
+          {queueUnavailable ? (
+            <span className="text-[10px] text-muted">Ext telemetry unavailable</span>
+          ) : null}
         </div>
 
         <div className="rounded-lg border border-divider bg-background-secondary/60 px-3 py-2">
@@ -162,7 +182,11 @@ export function SyncActivityPanel({
             compact
             className="w-full"
             title="No synchronization events"
-            description="Simulated sync operations for this workspace will appear here."
+            description={
+              isLiveMode
+                ? "Capture and sync activity events for this workspace will appear here."
+                : "Simulated sync operations for this workspace will appear here."
+            }
             icon={<RefreshCw size={19} strokeWidth={1.75} aria-hidden="true" />}
           />
         </div>

@@ -11,6 +11,8 @@ export interface RelayLiveAuthSession {
 
 export const LOCAL_DEV_API_BASE_URL = "http://localhost:4000";
 export const PRODUCTION_API_BASE_URL = "https://relay-backend-onmf.onrender.com";
+export const PRODUCTION_DASHBOARD_ORIGIN = "https://relay-zh6r.vercel.app";
+export const PRODUCTION_EXTENSION_ID = "dbhepchdaadchcnokaogjalfgfoaknop";
 
 const SESSION_KEY = "relay_live_auth_session_v1";
 const EXTENSION_ID_KEY = "relay_chrome_extension_id_v1";
@@ -32,7 +34,7 @@ export function getDefaultApiBaseUrl(): string {
   return LOCAL_DEV_API_BASE_URL;
 }
 
-export function getConfiguredExtensionId(): string {
+export function getConfiguredExtensionId(options?: { origin?: string }): string {
   if (typeof window !== "undefined") {
     const saved = window.localStorage.getItem(EXTENSION_ID_KEY)?.trim();
     if (saved) return saved;
@@ -43,6 +45,12 @@ export function getConfiguredExtensionId(): string {
       : undefined;
   if (configured) {
     return configured;
+  }
+  const currentOrigin =
+    options?.origin ??
+    (typeof window !== "undefined" ? (window.location?.origin ?? "") : "");
+  if (currentOrigin === PRODUCTION_DASHBOARD_ORIGIN) {
+    return PRODUCTION_EXTENSION_ID;
   }
   return "";
 }

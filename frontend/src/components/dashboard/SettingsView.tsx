@@ -171,11 +171,12 @@ export function SettingsView({
             Settings
           </h1>
           <p className="mt-1 text-sm text-muted">
-            Configure theme appearance, continuity preferences, and inspect demo
-            environment details.
+            {isLiveMode
+              ? "Configure theme appearance, continuity preferences, Chrome extension bridge, and live workspace settings."
+              : "Configure theme appearance, continuity preferences, and inspect demo environment details."}
           </p>
         </div>
-        <DemoNotice compact />
+        {!isLiveMode ? <DemoNotice compact /> : null}
       </div>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">

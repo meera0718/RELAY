@@ -655,8 +655,21 @@ export async function registerSnapshotRoutes(
                 isRecommended: true,
               });
             }
-          } catch {
-            // Preserve primary snapshot success cleanly if optional telemetry tables are mocked in unit tests.
+          } catch (continuityErr) {
+            // Preserve primary snapshot success cleanly if optional continuity updates or mocked telemetry tables fail.
+            request.log.warn(
+              {
+                operation: "snapshot_continuity_activity_insert",
+                workspaceId: session.workspace_id,
+                sessionId: session.id,
+                snapshotId: result.snapshot.id,
+                err:
+                  continuityErr instanceof Error
+                    ? { name: continuityErr.name, message: continuityErr.message }
+                    : String(continuityErr),
+              },
+              "Optional snapshot continuity/activity update failed after snapshot commit",
+            );
           }
         }
 

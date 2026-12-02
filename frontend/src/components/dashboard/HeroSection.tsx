@@ -1,5 +1,6 @@
 import { ArrowRight, Camera, Clock, Monitor, Loader2 } from "lucide-react";
 import { DemoNotice, StatusBadge } from "./StatusPrimitives";
+import { resolveHeroPresentation } from "@/lib/extensionBridge";
 import type { ConnectionStatus, DashboardMetrics, Workspace } from "./types";
 
 function formatUtcTimestamp(isoString: string | null): string | null {
@@ -35,6 +36,9 @@ export interface HeroSectionProps {
   metrics: DashboardMetrics;
   connectionStatus: ConnectionStatus;
   lastSyncAt: string | null;
+  extensionLastSyncAt?: string | null;
+  networkStatusLabel?: string;
+  isLiveMode?: boolean;
   isCapturing?: boolean;
   onCaptureState: () => void;
   onNavigateSessions: () => void;
@@ -45,15 +49,27 @@ export function HeroSection({
   metrics,
   connectionStatus,
   lastSyncAt,
+  extensionLastSyncAt = null,
+  networkStatusLabel,
+  isLiveMode = false,
   isCapturing = false,
   onCaptureState,
   onNavigateSessions,
 }: HeroSectionProps) {
-  const formattedSync = formatUtcTimestamp(lastSyncAt);
+  const presentation = resolveHeroPresentation({
+    isLiveMode,
+    workspaceName: workspace.name,
+    connectionStatus,
+    networkStatusLabel,
+    demoLastSyncAt: lastSyncAt,
+    liveLastRefreshedAt: lastSyncAt,
+    extensionLastSyncAt,
+  });
+  const formattedSync = formatUtcTimestamp(presentation.effectiveSyncAt);
 
   const continuitySummary =
     connectionStatus === "offline"
-      ? `Simulated offline mode is active in ${workspace.name}. Captures are staged in local demo memory until reconnection.`
+      ? presentation.offlineSummary
       : metrics.interruptedSessionsCount > 0
         ? `${metrics.activeSessionsCount} active session(s) running in ${workspace.name}; ${metrics.interruptedSessionsCount} interrupted session(s) are ready for recovery.`
         : `${metrics.activeSessionsCount} active session(s) protected across ${metrics.savedSnapshotsCount} saved snapshot(s) in ${workspace.name}.`;
@@ -77,14 +93,10 @@ export function HeroSection({
             </span>
             <StatusBadge
               status={connectionStatus}
-              label={
-                connectionStatus === "online"
-                  ? "Online (Demo)"
-                  : "Offline (Demo)"
-              }
+              label={presentation.statusLabel}
               size="sm"
             />
-            <DemoNotice compact />
+            {presentation.showDemoNotice ? <DemoNotice compact /> : null}
           </div>
 
           <h1
@@ -102,7 +114,7 @@ export function HeroSection({
             <div className="flex items-center gap-1.5 pt-0.5 text-xs text-muted">
               <Clock size={13} strokeWidth={1.9} aria-hidden="true" />
               <span>
-                Last demo sync:{" "}
+                {presentation.syncTimePrefix}{" "}
                 <span className="font-mono tabular-nums text-foreground-secondary">
                   {formattedSync}
                 </span>

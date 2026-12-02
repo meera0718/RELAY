@@ -165,7 +165,9 @@ export function SyncActivityView({
   const overallSyncLabel = isLiveMode
     ? connectionStatus === "offline"
       ? "Offline — backend sync unavailable until connectivity returns."
-      : `Live cloud mode active — ${syncedCount} synced, ${pendingCount} pending, ${failedCount} failed.`
+      : queueUnavailable
+        ? `Live Supabase connected — connect Chrome extension to inspect active upload outbox (${syncedCount} synced history operation(s)).`
+        : `Live cloud mode active — ${syncedCount} completed, ${pendingCount} pending, ${failedCount} failed.`
     : connectionStatus === "offline"
       ? "Simulated offline mode active — operations remain queued locally."
       : failedCount > 0 || pendingCount > 0

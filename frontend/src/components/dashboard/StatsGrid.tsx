@@ -2,8 +2,9 @@ import type { LucideIcon } from "lucide-react";
 import { Camera, Monitor, RefreshCw, ShieldCheck } from "lucide-react";
 import { StatusBadge } from "./StatusPrimitives";
 import {
-  computeAuthoritativeOutboxCounts,
+  deriveDashboardExtensionStripState,
   resolveDashboardRemoteSnapshotCount,
+  resolveDashboardSavedSnapshotCount,
   type ExtensionBridgeResult,
 } from "@/lib/extensionBridge";
 import type {
@@ -69,6 +70,21 @@ export function StatsGrid({
         ? "warning"
         : "critical";
 
+  const extTelemetry = extensionBridge?.connected ? extensionBridge.telemetry : null;
+  const authoritativeSavedSnapshots = resolveDashboardSavedSnapshotCount({
+    isLiveMode,
+    liveWorkspaceSnapshotCount: metrics.savedSnapshotsCount,
+    liveWorkspaceTotalCount: remoteSnapshotTotal,
+    extensionRemoteSnapshotCount: extTelemetry?.remoteSnapshotCount,
+  });
+  const extStrip = deriveDashboardExtensionStripState({
+    isLiveMode,
+    extensionBridge,
+    demoSavedSnapshotsCount: metrics.savedSnapshotsCount,
+    demoPendingCount: metrics.pendingSyncCount,
+    demoFailedCount: metrics.failedSyncCount,
+  });
+
   const cards: StatCardConfig[] = [
     {
       id: "active-sessions",
@@ -88,11 +104,11 @@ export function StatsGrid({
       id: "saved-snapshots",
       section: "snapshots",
       label: "Saved Snapshots",
-      value: String(metrics.savedSnapshotsCount),
+      value: String(authoritativeSavedSnapshots),
       sublabel: formatShortUtc(metrics.latestCaptureAt),
-      status: metrics.savedSnapshotsCount > 0 ? "available" : "expired",
+      status: authoritativeSavedSnapshots > 0 ? "available" : "expired",
       statusLabel:
-        metrics.savedSnapshotsCount > 0 ? "Checkpoints Ready" : "Empty",
+        authoritativeSavedSnapshots > 0 ? "Checkpoints Ready" : "Empty",
       Icon: Camera,
       iconToneClass:
         "text-accent-secondary bg-accent-secondary/12 border-accent-secondary/25",
@@ -101,30 +117,44 @@ export function StatsGrid({
       id: "pending-sync",
       section: "sync",
       label: "Pending Sync Items",
-      value: String(metrics.pendingSyncCount),
-      sublabel:
-        metrics.failedSyncCount > 0
+      value: isLiveMode && !extStrip.pendingQueueAvailable
+        ? "—"
+        : String(metrics.pendingSyncCount),
+      sublabel: isLiveMode
+        ? !extStrip.pendingQueueAvailable
+          ? extStrip.pendingQueueTooltip
+          : metrics.failedSyncCount > 0
+            ? `${metrics.failedSyncCount} failed or paused in extension outbox`
+            : !browserOnline || connectionStatus === "offline"
+              ? "Offline — local captures queued in extension outbox"
+              : metrics.pendingSyncCount === 0
+                ? "Extension upload queue clear"
+                : "Awaiting extension upload"
+        : metrics.failedSyncCount > 0
           ? `${metrics.failedSyncCount} failed · retry needed`
           : connectionStatus === "offline"
             ? "Queued in simulated offline mode"
             : metrics.pendingSyncCount === 0
               ? "Queue clear in demo state"
               : "Awaiting local sync flush",
-      status:
-        metrics.failedSyncCount > 0
+      status: isLiveMode && !extStrip.pendingQueueAvailable
+        ? "offline"
+        : metrics.failedSyncCount > 0
           ? "failed"
           : metrics.pendingSyncCount > 0
             ? "pending"
             : "synced",
-      statusLabel:
-        metrics.failedSyncCount > 0
+      statusLabel: isLiveMode && !extStrip.pendingQueueAvailable
+        ? extStrip.pendingQueueShortStatus
+        : metrics.failedSyncCount > 0
           ? `${metrics.failedSyncCount} Failed`
           : metrics.pendingSyncCount > 0
             ? "Queued"
             : "Up to Date",
       Icon: RefreshCw,
-      iconToneClass:
-        metrics.failedSyncCount > 0
+      iconToneClass: isLiveMode && !extStrip.pendingQueueAvailable
+        ? "text-warning bg-warning/12 border-warning/25"
+        : metrics.failedSyncCount > 0
           ? "text-error bg-error/12 border-error/25"
           : metrics.pendingSyncCount > 0
             ? "text-warning bg-warning/12 border-warning/25"
@@ -244,8 +274,6 @@ export function StatsGrid({
 
       {/* Live local-first continuity summary strip (Overview integration) */}
       {(() => {
-        const extTelemetry = extensionBridge?.connected ? extensionBridge.telemetry : null;
-        const localSnapshotsCount = extTelemetry?.storageUsage.snapshotCount ?? (isLiveMode ? 0 : metrics.savedSnapshotsCount);
         const remoteSnapshotsCount = resolveDashboardRemoteSnapshotCount({
           isLiveMode,
           liveWorkspaceSnapshotCount: metrics.savedSnapshotsCount,
@@ -253,11 +281,6 @@ export function StatsGrid({
           extensionRemoteSnapshotCount: extTelemetry?.remoteSnapshotCount,
         });
         const totalOpeningsCount = extTelemetry?.tabHistory?.totalOpenings ?? 0;
-        const pendingExtensionCount = extTelemetry
-          ? computeAuthoritativeOutboxCounts(extTelemetry.outbox).totalActionableCount
-          : isLiveMode
-            ? null
-            : metrics.pendingSyncCount + metrics.failedSyncCount;
         const effectiveSyncAt =
           extTelemetry?.sync.lastSyncAt ?? lastSyncAt ?? metrics.latestCaptureAt;
         const effectiveError =
@@ -267,7 +290,7 @@ export function StatsGrid({
           extTelemetry?.networkSyncStatus?.label ??
           (!browserOnline || connectionStatus === "offline"
             ? "Offline — saving locally"
-            : typeof pendingExtensionCount === "number" && pendingExtensionCount > 0
+            : extStrip.pendingQueueAvailable && Number(extStrip.pendingQueueDisplay) > 0
               ? "Online with pending changes"
               : "Online and synced");
 
@@ -275,7 +298,12 @@ export function StatsGrid({
           <div className="mt-4 grid grid-cols-2 gap-3 rounded-xl border border-border bg-surface p-4 text-xs shadow-card sm:grid-cols-3 lg:grid-cols-6">
             <div>
               <span className="text-muted">Local Snapshots</span>
-              <p className="mt-0.5 font-mono text-sm font-semibold text-foreground">{localSnapshotsCount}</p>
+              <p
+                className="mt-0.5 font-mono text-sm font-semibold text-foreground"
+                title={!extStrip.localSnapshotsAvailable ? extStrip.pendingQueueTooltip : undefined}
+              >
+                {extStrip.localSnapshotsDisplay}
+              </p>
             </div>
             <div>
               <span className="text-muted">Remote Snapshots</span>
@@ -285,9 +313,9 @@ export function StatsGrid({
               <span className="text-muted">Pending Queue</span>
               <p
                 className="mt-0.5 font-mono text-sm font-semibold text-warning"
-                title={pendingExtensionCount === null ? "Connect Chrome extension to inspect active upload outbox" : undefined}
+                title={extStrip.pendingQueueTooltip}
               >
-                {pendingExtensionCount === null ? "— (Ext offline)" : pendingExtensionCount}
+                {extStrip.pendingQueueDisplay}
               </p>
             </div>
             <div>

@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
   computeAuthoritativeOutboxCounts,
   DEFAULT_LOCAL_TAB_HISTORY_PREFERENCES,
+  deriveDashboardExtensionStripState,
   deriveDashboardUploadQueueCounts,
   deriveTabHistoryViewState,
   describeUnavailableChromeMessaging,
@@ -11,7 +12,11 @@ import {
   loadLocalTabHistoryPreferences,
   normalizeExtensionIdInput,
   probeRelayExtension,
+  reconcileCaptureActivitiesWithSnapshots,
+  resolveDashboardNetworkStatusLabel,
   resolveDashboardRemoteSnapshotCount,
+  resolveDashboardSavedSnapshotCount,
+  resolveHeroPresentation,
   saveLocalTabHistoryPreferences,
   validateChromeExtensionId,
 } from "./extensionBridge";
@@ -23,6 +28,8 @@ import {
   isAuthSessionExpired,
   LOCAL_DEV_API_BASE_URL,
   PRODUCTION_API_BASE_URL,
+  PRODUCTION_DASHBOARD_ORIGIN,
+  PRODUCTION_EXTENSION_ID,
   resetPasswordWithRelayBackend,
   saveStoredAuthSession,
   setConfiguredExtensionId,
@@ -1312,5 +1319,498 @@ describe("Stage 29: Real Dashboard Integration (Auth, API, Extension Bridge, Tim
     assert.equal(demoCounts.pendingCount, 1);
     assert.equal(demoCounts.failedCount, 1);
     assert.equal(demoCounts.syncedCount, 1);
+  });
+
+  it("renders honest Live Mode hero labels and timestamps while preserving Demo Mode compatibility", () => {
+    const mockDemoSyncIso = "2026-11-28T18:41:00.000Z";
+    const liveRefreshIso = "2026-12-02T17:44:32.000Z";
+    const extSyncIso = "2026-12-02T17:43:53.624Z";
+
+    const demoHero = resolveHeroPresentation({
+      isLiveMode: false,
+      workspaceName: "Engineering",
+      connectionStatus: "online",
+      demoLastSyncAt: mockDemoSyncIso,
+      liveLastRefreshedAt: null,
+      extensionLastSyncAt: null,
+    });
+    assert.equal(demoHero.statusLabel, "Online (Demo)");
+    assert.equal(demoHero.showDemoNotice, true);
+    assert.equal(demoHero.syncTimePrefix, "Last demo sync:");
+    assert.equal(demoHero.effectiveSyncAt, mockDemoSyncIso);
+
+    const liveNoExtHero = resolveHeroPresentation({
+      isLiveMode: true,
+      workspaceName: "Primary Workspace",
+      connectionStatus: "online",
+      demoLastSyncAt: mockDemoSyncIso,
+      liveLastRefreshedAt: liveRefreshIso,
+      extensionLastSyncAt: null,
+    });
+    assert.equal(liveNoExtHero.statusLabel, "Online and synced");
+    assert.equal(liveNoExtHero.showDemoNotice, false);
+    assert.equal(liveNoExtHero.syncTimePrefix, "Dashboard refreshed:");
+    assert.equal(liveNoExtHero.effectiveSyncAt, liveRefreshIso);
+    assert.notEqual(liveNoExtHero.effectiveSyncAt, mockDemoSyncIso);
+
+    const liveWithExtHero = resolveHeroPresentation({
+      isLiveMode: true,
+      workspaceName: "Primary Workspace",
+      connectionStatus: "online",
+      demoLastSyncAt: mockDemoSyncIso,
+      liveLastRefreshedAt: liveRefreshIso,
+      extensionLastSyncAt: extSyncIso,
+    });
+    assert.equal(liveWithExtHero.syncTimePrefix, "Last cloud sync:");
+    assert.equal(liveWithExtHero.effectiveSyncAt, extSyncIso);
+
+    const liveNoTimestamps = resolveHeroPresentation({
+      isLiveMode: true,
+      workspaceName: "Primary Workspace",
+      connectionStatus: "online",
+      demoLastSyncAt: mockDemoSyncIso,
+      liveLastRefreshedAt: null,
+      extensionLastSyncAt: null,
+    });
+    assert.equal(liveNoTimestamps.effectiveSyncAt, null);
+  });
+
+  it("reconciles capture sync_activities display status against confirmed synced snapshots without mutating source objects", () => {
+    const originalPendingCapture = {
+      id: "act-cap-synced",
+      workspaceId: "ws-1",
+      snapshotId: "snap-1",
+      category: "capture",
+      status: "pending",
+      description: "5 tabs synced",
+      timestamp: "2026-12-02T17:43:53.000Z",
+    };
+    const originalUnmatchedPending = {
+      id: "act-cap-missing",
+      workspaceId: "ws-1",
+      snapshotId: "snap-missing",
+      category: "capture",
+      status: "pending",
+      timestamp: "2026-12-02T17:42:00.000Z",
+    };
+    const originalFailed = {
+      id: "act-cap-failed",
+      workspaceId: "ws-1",
+      snapshotId: "snap-1",
+      category: "capture",
+      status: "failed",
+      timestamp: "2026-12-02T17:41:00.000Z",
+    };
+    const originalPendingWithError = {
+      id: "act-cap-err",
+      workspaceId: "ws-1",
+      snapshotId: "snap-1",
+      category: "capture",
+      status: "pending",
+      errorMessage: "Upload retry required",
+      timestamp: "2026-12-02T17:40:00.000Z",
+    };
+    const originalNonCapture = {
+      id: "act-sync-pending",
+      workspaceId: "ws-1",
+      snapshotId: "snap-1",
+      category: "sync",
+      status: "pending",
+      timestamp: "2026-12-02T17:39:00.000Z",
+    };
+
+    const sourceActivities: Array<{
+      id: string;
+      workspaceId: string;
+      snapshotId: string;
+      category: string;
+      status: string;
+      description?: string;
+      errorMessage?: string;
+      timestamp: string;
+    }> = [
+      originalPendingCapture,
+      originalUnmatchedPending,
+      originalFailed,
+      originalPendingWithError,
+      originalNonCapture,
+    ];
+    const snapshots = [
+      { id: "snap-1", workspaceId: "ws-1", syncStatus: "synced" },
+      { id: "snap-other-ws", workspaceId: "ws-2", syncStatus: "synced" },
+    ];
+
+    const reconciled = reconcileCaptureActivitiesWithSnapshots(
+      sourceActivities,
+      snapshots,
+    );
+
+    assert.equal(reconciled[0]?.status, "synced");
+    assert.equal(reconciled[0]?.description, "5 tabs synced");
+    assert.equal(reconciled[1]?.status, "pending");
+    assert.equal(reconciled[2]?.status, "failed");
+    assert.equal(reconciled[3]?.status, "pending");
+    assert.equal(reconciled[4]?.status, "pending");
+    // Original source records must never be mutated.
+    assert.equal(originalPendingCapture.status, "pending");
+    assert.notEqual(reconciled[0], originalPendingCapture);
+  });
+
+  it("resolves production extension ID safely and distinguishes missing ID, offline, and verified zero counts", () => {
+    const env = process.env as Record<string, string | undefined>;
+    const origExtId = env.NEXT_PUBLIC_RELAY_EXTENSION_ID;
+    const origWindow = globalThis.window;
+    const storageMap = new Map<string, string>();
+    Object.defineProperty(globalThis, "window", {
+      configurable: true,
+      writable: true,
+      value: {
+        localStorage: {
+          getItem: (key: string) => storageMap.get(key) ?? null,
+          setItem: (key: string, val: string) => {
+            storageMap.set(key, val);
+          },
+          removeItem: (key: string) => {
+            storageMap.delete(key);
+          },
+        },
+        location: { origin: "http://localhost:3000" },
+      },
+    });
+    try {
+      setConfiguredExtensionId("");
+      delete env.NEXT_PUBLIC_RELAY_EXTENSION_ID;
+
+      assert.equal(
+        getConfiguredExtensionId({ origin: PRODUCTION_DASHBOARD_ORIGIN }),
+        PRODUCTION_EXTENSION_ID,
+      );
+      assert.equal(
+        getConfiguredExtensionId({ origin: "http://localhost:3000" }),
+        "",
+      );
+
+      env.NEXT_PUBLIC_RELAY_EXTENSION_ID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+      assert.equal(
+        getConfiguredExtensionId({ origin: PRODUCTION_DASHBOARD_ORIGIN }),
+        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      );
+
+      setConfiguredExtensionId("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+      assert.equal(
+        getConfiguredExtensionId({ origin: PRODUCTION_DASHBOARD_ORIGIN }),
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      );
+      assert.equal(
+        getConfiguredExtensionId({ origin: "http://localhost:3000" }),
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      );
+    } finally {
+      setConfiguredExtensionId("");
+      Object.defineProperty(globalThis, "window", {
+        configurable: true,
+        writable: true,
+        value: origWindow,
+      });
+      if (origExtId === undefined) {
+        delete env.NEXT_PUBLIC_RELAY_EXTENSION_ID;
+      } else {
+        env.NEXT_PUBLIC_RELAY_EXTENSION_ID = origExtId;
+      }
+    }
+
+    const missingIdStrip = deriveDashboardExtensionStripState({
+      isLiveMode: true,
+      extensionBridge: {
+        connected: false,
+        reason: "missing_extension_id",
+        message: "Extension ID not set",
+      },
+      demoSavedSnapshotsCount: 0,
+      demoPendingCount: 0,
+      demoFailedCount: 0,
+    });
+    assert.equal(missingIdStrip.localSnapshotsDisplay, "—");
+    assert.equal(missingIdStrip.pendingQueueDisplay, "— (Ext ID unset)");
+    assert.equal(missingIdStrip.pendingQueueAvailable, false);
+
+    const offlineStrip = deriveDashboardExtensionStripState({
+      isLiveMode: true,
+      extensionBridge: {
+        connected: false,
+        reason: "offline",
+        message: "Offline",
+      },
+      demoSavedSnapshotsCount: 0,
+      demoPendingCount: 0,
+      demoFailedCount: 0,
+    });
+    assert.equal(offlineStrip.localSnapshotsDisplay, "—");
+    assert.equal(offlineStrip.pendingQueueDisplay, "— (Ext offline)");
+
+    const connectedZeroStrip = deriveDashboardExtensionStripState({
+      isLiveMode: true,
+      extensionBridge: {
+        connected: true,
+        extensionId: PRODUCTION_EXTENSION_ID,
+        telemetry: {
+          connectionState: "cloud_target_configured",
+          cloudSyncEnabled: true,
+          extensionVersion: "0.1.0",
+          lastCaptureAt: "2026-12-02T17:43:53.624Z",
+          lastCapturedTabCount: 4,
+          lastOmittedTabCount: 0,
+          lastRedactedUrlCount: 0,
+          storageUsage: {
+            available: true,
+            snapshotCount: 50,
+            totalBytes: 88_000,
+            health: "healthy",
+            pendingUploadCount: 0,
+            failedOrPausedQueueCount: 0,
+          },
+          outbox: {
+            pendingCount: 0,
+            inFlightCount: 0,
+            retryScheduledCount: 0,
+            authPausedCount: 0,
+            deadLetterCount: 0,
+            completedCount: 116,
+          },
+          sync: {
+            lastSyncAt: "2026-12-02T17:43:53.624Z",
+            lastSyncStatus: "synced",
+            lastSyncMessage: "Synchronized",
+          },
+          remoteSnapshotCount: 116,
+          lastSyncError: null,
+          lastInterruptionClassification: null,
+        },
+      },
+      demoSavedSnapshotsCount: 0,
+      demoPendingCount: 0,
+      demoFailedCount: 0,
+    });
+    assert.equal(connectedZeroStrip.localSnapshotsDisplay, "50");
+    assert.equal(connectedZeroStrip.pendingQueueDisplay, "0");
+    assert.equal(connectedZeroStrip.pendingQueueAvailable, true);
+    assert.equal(connectedZeroStrip.pendingQueueShortStatus, "Queue clear");
+  });
+
+  it("aligns Saved Snapshots and Remote Snapshots above the 500-item cache limit while preserving fallback behavior", () => {
+    assert.equal(
+      resolveDashboardSavedSnapshotCount({
+        isLiveMode: true,
+        liveWorkspaceSnapshotCount: 500,
+        liveWorkspaceTotalCount: 520,
+        extensionRemoteSnapshotCount: 520,
+      }),
+      520,
+    );
+    assert.equal(
+      resolveDashboardRemoteSnapshotCount({
+        isLiveMode: true,
+        liveWorkspaceSnapshotCount: 500,
+        liveWorkspaceTotalCount: 520,
+        extensionRemoteSnapshotCount: 520,
+      }),
+      520,
+    );
+
+    // Partial/missing totalCount safely falls back to loaded snapshot count before extension count.
+    assert.equal(
+      resolveDashboardSavedSnapshotCount({
+        isLiveMode: true,
+        liveWorkspaceSnapshotCount: 37,
+        liveWorkspaceTotalCount: null,
+        extensionRemoteSnapshotCount: 99,
+      }),
+      37,
+    );
+    assert.equal(
+      resolveDashboardRemoteSnapshotCount({
+        isLiveMode: true,
+        liveWorkspaceSnapshotCount: 37,
+        liveWorkspaceTotalCount: undefined,
+        extensionRemoteSnapshotCount: 99,
+      }),
+      37,
+    );
+
+    // Authoritative backend totalCount wins over stale higher or lower extension counts.
+    assert.equal(
+      resolveDashboardRemoteSnapshotCount({
+        isLiveMode: true,
+        liveWorkspaceSnapshotCount: 117,
+        liveWorkspaceTotalCount: 117,
+        extensionRemoteSnapshotCount: 125,
+      }),
+      117,
+    );
+    assert.equal(
+      resolveDashboardSavedSnapshotCount({
+        isLiveMode: true,
+        liveWorkspaceSnapshotCount: 117,
+        liveWorkspaceTotalCount: 117,
+        extensionRemoteSnapshotCount: 125,
+      }),
+      117,
+    );
+    assert.equal(
+      resolveDashboardRemoteSnapshotCount({
+        isLiveMode: true,
+        liveWorkspaceSnapshotCount: 0,
+        liveWorkspaceTotalCount: 0,
+        extensionRemoteSnapshotCount: 12,
+      }),
+      0,
+    );
+
+    // Extension remote count is used only when backend counts are unavailable, with validation.
+    assert.equal(
+      resolveDashboardRemoteSnapshotCount({
+        isLiveMode: true,
+        liveWorkspaceSnapshotCount: 0,
+        liveWorkspaceTotalCount: null,
+        extensionRemoteSnapshotCount: 116,
+      }),
+      116,
+    );
+    assert.equal(
+      resolveDashboardRemoteSnapshotCount({
+        isLiveMode: true,
+        liveWorkspaceSnapshotCount: 0,
+        liveWorkspaceTotalCount: null,
+        extensionRemoteSnapshotCount: Number.NaN,
+      }),
+      0,
+    );
+    assert.equal(
+      resolveDashboardRemoteSnapshotCount({
+        isLiveMode: true,
+        liveWorkspaceSnapshotCount: 0,
+        liveWorkspaceTotalCount: null,
+        extensionRemoteSnapshotCount: -4,
+      }),
+      0,
+    );
+
+    // Demo Mode preserves synthetic workspace snapshot count for Saved Snapshots.
+    assert.equal(
+      resolveDashboardSavedSnapshotCount({
+        isLiveMode: false,
+        liveWorkspaceSnapshotCount: 3,
+        liveWorkspaceTotalCount: 0,
+        extensionRemoteSnapshotCount: undefined,
+      }),
+      3,
+    );
+    assert.equal(
+      resolveDashboardSavedSnapshotCount({
+        isLiveMode: false,
+        liveWorkspaceSnapshotCount: Number.NaN,
+        liveWorkspaceTotalCount: null,
+        extensionRemoteSnapshotCount: 50,
+      }),
+      0,
+    );
+  });
+
+  it("prioritizes liveError over healthy extension telemetry while preserving offline and syncing precedence", () => {
+    const healthyExtensionBridge = {
+      connected: true as const,
+      extensionId: PRODUCTION_EXTENSION_ID,
+      telemetry: {
+        connectionState: "cloud_target_configured" as const,
+        cloudSyncEnabled: true,
+        extensionVersion: "0.1.0",
+        lastCaptureAt: null,
+        lastCapturedTabCount: 0,
+        lastOmittedTabCount: 0,
+        lastRedactedUrlCount: 0,
+        networkSyncStatus: {
+          state: "online_synced" as const,
+          label: "Online and synced",
+          detail: "Cloud sync healthy",
+          online: true,
+        },
+        storageUsage: {
+          available: true,
+          snapshotCount: 50,
+          totalBytes: 1024,
+          health: "healthy" as const,
+          pendingUploadCount: 0,
+          failedOrPausedQueueCount: 0,
+        },
+        outbox: {
+          pendingCount: 0,
+          retryScheduledCount: 0,
+          authPausedCount: 0,
+          deadLetterCount: 0,
+        },
+        sync: {
+          lastSyncAt: "2026-12-02T17:43:53.624Z",
+          lastSyncStatus: "synced",
+          lastSyncMessage: "Synced",
+        },
+        lastInterruptionClassification: null,
+      },
+    };
+
+    // liveError is never masked by a healthy extension network status.
+    assert.equal(
+      resolveDashboardNetworkStatusLabel({
+        browserOnline: true,
+        isLiveMode: true,
+        isSyncing: false,
+        liveLoading: false,
+        liveError: "Backend returned 503",
+        extensionBridge: healthyExtensionBridge,
+        pendingSyncCount: 0,
+      }),
+      "Sync failed",
+    );
+
+    // Browser offline takes highest precedence even with liveError or healthy extension.
+    assert.equal(
+      resolveDashboardNetworkStatusLabel({
+        browserOnline: false,
+        isLiveMode: true,
+        isSyncing: true,
+        liveLoading: true,
+        liveError: "Backend returned 503",
+        extensionBridge: healthyExtensionBridge,
+        pendingSyncCount: 0,
+      }),
+      "Offline — saving locally",
+    );
+
+    // Active sync/loading remains next after browser online check.
+    assert.equal(
+      resolveDashboardNetworkStatusLabel({
+        browserOnline: true,
+        isLiveMode: true,
+        isSyncing: false,
+        liveLoading: true,
+        liveError: "Previous error",
+        extensionBridge: healthyExtensionBridge,
+        pendingSyncCount: 0,
+      }),
+      "Synchronizing...",
+    );
+
+    // Extension network status is used cleanly when no dashboard API error exists.
+    assert.equal(
+      resolveDashboardNetworkStatusLabel({
+        browserOnline: true,
+        isLiveMode: true,
+        isSyncing: false,
+        liveLoading: false,
+        liveError: null,
+        extensionBridge: healthyExtensionBridge,
+        pendingSyncCount: 0,
+      }),
+      "Online and synced",
+    );
   });
 });
