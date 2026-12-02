@@ -9,19 +9,27 @@ export interface RelayLiveAuthSession {
   };
 }
 
+export const LOCAL_DEV_API_BASE_URL = "http://localhost:4000";
+export const PRODUCTION_API_BASE_URL = "https://relay-backend-onmf.onrender.com";
+
 const SESSION_KEY = "relay_live_auth_session_v1";
 const EXTENSION_ID_KEY = "relay_chrome_extension_id_v1";
 const TOKEN_SKEW_MS = 30_000;
 
 export function getDefaultApiBaseUrl(): string {
-  if (
-    typeof process !== "undefined" &&
-    typeof process.env?.NEXT_PUBLIC_RELAY_API_URL === "string" &&
-    process.env.NEXT_PUBLIC_RELAY_API_URL.trim()
-  ) {
-    return process.env.NEXT_PUBLIC_RELAY_API_URL.trim().replace(/\/+$/, "");
+  const configured =
+    typeof process !== "undefined"
+      ? process.env.NEXT_PUBLIC_RELAY_API_URL?.trim()
+      : undefined;
+  if (configured) {
+    return configured.replace(/\/+$/, "");
   }
-  return "http://localhost:4000";
+  const nodeEnv =
+    typeof process !== "undefined" ? process.env.NODE_ENV : undefined;
+  if (nodeEnv === "production") {
+    return PRODUCTION_API_BASE_URL;
+  }
+  return LOCAL_DEV_API_BASE_URL;
 }
 
 export function getConfiguredExtensionId(): string {
@@ -29,11 +37,12 @@ export function getConfiguredExtensionId(): string {
     const saved = window.localStorage.getItem(EXTENSION_ID_KEY)?.trim();
     if (saved) return saved;
   }
-  if (
-    typeof process !== "undefined" &&
-    typeof process.env?.NEXT_PUBLIC_RELAY_EXTENSION_ID === "string"
-  ) {
-    return process.env.NEXT_PUBLIC_RELAY_EXTENSION_ID.trim();
+  const configured =
+    typeof process !== "undefined"
+      ? process.env.NEXT_PUBLIC_RELAY_EXTENSION_ID?.trim()
+      : undefined;
+  if (configured) {
+    return configured;
   }
   return "";
 }
@@ -209,7 +218,8 @@ export async function refreshStoredAuthSession(
     const controller = new AbortController();
     const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const res = await fetchFn(`${current.apiBaseUrl}/api/v1/auth/refresh`, {
+      const baseUrl = (current.apiBaseUrl || getDefaultApiBaseUrl()).replace(/\/+$/, "");
+      const res = await fetchFn(`${baseUrl}/api/v1/auth/refresh`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ refreshToken: current.refreshToken }),
@@ -273,8 +283,8 @@ export function getSupabasePublicConfig(): { url: string; anonKey: string } | nu
   if (typeof process === "undefined") {
     return null;
   }
-  const url = process.env?.NEXT_PUBLIC_SUPABASE_URL?.trim() ?? "";
-  const anonKey = process.env?.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim() ?? "";
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL?.trim() ?? "";
+  const anonKey = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY?.trim() ?? "";
   if (!url || !anonKey) {
     return null;
   }
@@ -409,7 +419,8 @@ export async function signOutWithRelayBackend(
   clearStoredAuthSession();
   if (!current) return;
   try {
-    await fetchFn(`${current.apiBaseUrl}/api/v1/auth/sign-out`, {
+    const baseUrl = (current.apiBaseUrl || getDefaultApiBaseUrl()).replace(/\/+$/, "");
+    await fetchFn(`${baseUrl}/api/v1/auth/sign-out`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({}),

@@ -18,7 +18,10 @@ import { createRelayApiClient, RelayApiError } from "./relayApi";
 import {
   clearStoredAuthSession,
   getConfiguredExtensionId,
+  getDefaultApiBaseUrl,
   isAuthSessionExpired,
+  LOCAL_DEV_API_BASE_URL,
+  PRODUCTION_API_BASE_URL,
   resetPasswordWithRelayBackend,
   saveStoredAuthSession,
   setConfiguredExtensionId,
@@ -1097,5 +1100,36 @@ describe("Stage 29: Real Dashboard Integration (Auth, API, Extension Bridge, Tim
     assert.equal(getToastDurationMs("info") >= 9000, true);
     assert.equal(getToastDurationMs("error") >= 9000, true);
     assert.equal(getToastDurationMs("success") >= 5500, true);
+  });
+
+  it("resolves production backend URL in production builds, honors NEXT_PUBLIC_RELAY_API_URL, and preserves localhost:4000 for local development", () => {
+    const env = process.env as Record<string, string | undefined>;
+    const origApiUrl = env.NEXT_PUBLIC_RELAY_API_URL;
+    const origNodeEnv = env.NODE_ENV;
+    try {
+      delete env.NEXT_PUBLIC_RELAY_API_URL;
+      env.NODE_ENV = "production";
+      assert.equal(getDefaultApiBaseUrl(), PRODUCTION_API_BASE_URL);
+      assert.equal(getDefaultApiBaseUrl(), "https://relay-backend-onmf.onrender.com");
+
+      env.NODE_ENV = "development";
+      assert.equal(getDefaultApiBaseUrl(), LOCAL_DEV_API_BASE_URL);
+      assert.equal(getDefaultApiBaseUrl(), "http://localhost:4000");
+
+      env.NEXT_PUBLIC_RELAY_API_URL = "https://custom.relay.example///";
+      env.NODE_ENV = "production";
+      assert.equal(getDefaultApiBaseUrl(), "https://custom.relay.example");
+    } finally {
+      if (origApiUrl === undefined) {
+        delete env.NEXT_PUBLIC_RELAY_API_URL;
+      } else {
+        env.NEXT_PUBLIC_RELAY_API_URL = origApiUrl;
+      }
+      if (origNodeEnv === undefined) {
+        delete env.NODE_ENV;
+      } else {
+        env.NODE_ENV = origNodeEnv;
+      }
+    }
   });
 });

@@ -7,6 +7,7 @@ import type {
 } from "@/components/dashboard/types";
 import {
   clearStoredAuthSession,
+  getDefaultApiBaseUrl,
   isAuthSessionExpired,
   refreshStoredAuthSession,
   RelayAuthTransientError,
@@ -182,8 +183,9 @@ export function createRelayApiClient(options: {
     const runFetch = async (bearer: string): Promise<Response> => {
       const controller = new AbortController();
       const handle = globalThis.setTimeout(() => controller.abort(), timeoutMs);
+      const baseUrl = (session!.apiBaseUrl || getDefaultApiBaseUrl()).replace(/\/+$/, "");
       try {
-        return await fetcher(`${session!.apiBaseUrl}${path}`, {
+        return await fetcher(`${baseUrl}${path}`, {
           ...init,
           headers: {
             "Content-Type": "application/json",
