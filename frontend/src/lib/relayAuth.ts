@@ -18,13 +18,54 @@ const SESSION_KEY = "relay_live_auth_session_v1";
 const EXTENSION_ID_KEY = "relay_chrome_extension_id_v1";
 const TOKEN_SKEW_MS = 30_000;
 
-export function getDefaultApiBaseUrl(): string {
+function isLoopbackHost(hostname: string): boolean {
+  const normalized = hostname.trim().toLowerCase();
+  return (
+    normalized === "localhost" ||
+    normalized === "127.0.0.1" ||
+    normalized === "[::1]" ||
+    normalized === "::1" ||
+    normalized.endsWith(".localhost")
+  );
+}
+
+function isLoopbackApiUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return isLoopbackHost(parsed.hostname);
+  } catch {
+    return /^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(?:\/|$)/i.test(
+      rawUrl.trim(),
+    );
+  }
+}
+
+function getEffectiveHostname(options?: { hostname?: string }): string {
+  if (typeof options?.hostname === "string") {
+    return options.hostname.trim();
+  }
+  if (typeof window !== "undefined") {
+    return window.location?.hostname?.trim() ?? "";
+  }
+  return "";
+}
+
+export function getDefaultApiBaseUrl(options?: { hostname?: string }): string {
+  const hostname = getEffectiveHostname(options);
+  const isNonLoopbackBrowserHost = Boolean(hostname) && !isLoopbackHost(hostname);
   const configured =
     typeof process !== "undefined"
       ? process.env.NEXT_PUBLIC_RELAY_API_URL?.trim()
       : undefined;
   if (configured) {
-    return configured.replace(/\/+$/, "");
+    const normalized = configured.replace(/\/+$/, "");
+    if (isNonLoopbackBrowserHost && isLoopbackApiUrl(normalized)) {
+      return PRODUCTION_API_BASE_URL;
+    }
+    return normalized;
+  }
+  if (isNonLoopbackBrowserHost) {
+    return PRODUCTION_API_BASE_URL;
   }
   const nodeEnv =
     typeof process !== "undefined" ? process.env.NODE_ENV : undefined;
@@ -32,6 +73,22 @@ export function getDefaultApiBaseUrl(): string {
     return PRODUCTION_API_BASE_URL;
   }
   return LOCAL_DEV_API_BASE_URL;
+}
+
+export function resolveFrontendApiBaseUrl(
+  rawUrl?: string | null,
+  options?: { hostname?: string },
+): string {
+  const normalized = typeof rawUrl === "string" ? rawUrl.trim().replace(/\/+$/, "") : "";
+  if (!normalized) {
+    return getDefaultApiBaseUrl(options);
+  }
+  const hostname = getEffectiveHostname(options);
+  const isNonLoopbackBrowserHost = Boolean(hostname) && !isLoopbackHost(hostname);
+  if (isNonLoopbackBrowserHost && isLoopbackApiUrl(normalized)) {
+    return PRODUCTION_API_BASE_URL;
+  }
+  return normalized;
 }
 
 export function getConfiguredExtensionId(options?: { origin?: string }): string {
@@ -89,7 +146,7 @@ export function loadStoredAuthSession(): RelayLiveAuthSession | null {
       accessToken: parsed.accessToken.trim(),
       refreshToken: parsed.refreshToken ?? null,
       expiresAt: parsed.expiresAt ?? null,
-      apiBaseUrl: parsed.apiBaseUrl.replace(/\/+$/, ""),
+      apiBaseUrl: resolveFrontendApiBaseUrl(parsed.apiBaseUrl),
       user: {
         id: parsed.user.id,
         ...(parsed.user.email ? { email: parsed.user.email } : {}),
@@ -141,7 +198,7 @@ export async function signInWithRelayBackend(input: {
   | { ok: false; message: string; status: number }
 > {
   const fetcher = input.fetchFn ?? globalThis.fetch;
-  const apiBaseUrl = (input.apiBaseUrl ?? getDefaultApiBaseUrl()).replace(/\/+$/, "");
+  const apiBaseUrl = resolveFrontendApiBaseUrl(input.apiBaseUrl);
 
   try {
     const res = await fetcher(`${apiBaseUrl}/api/v1/auth/sign-in`, {
@@ -226,7 +283,7 @@ export async function refreshStoredAuthSession(
     const controller = new AbortController();
     const timer = globalThis.setTimeout(() => controller.abort(), timeoutMs);
     try {
-      const baseUrl = (current.apiBaseUrl || getDefaultApiBaseUrl()).replace(/\/+$/, "");
+      const baseUrl = resolveFrontendApiBaseUrl(current.apiBaseUrl);
       const res = await fetchFn(`${baseUrl}/api/v1/auth/refresh`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -261,7 +318,7 @@ export async function refreshStoredAuthSession(
         accessToken: body.accessToken,
         refreshToken: body.refreshToken ?? current.refreshToken,
         expiresAt: body.expiresAt ?? current.expiresAt,
-        apiBaseUrl: current.apiBaseUrl,
+        apiBaseUrl: baseUrl,
         user: {
           id: body.user?.id ?? current.user.id,
           ...(body.user?.email ?? current.user.email
@@ -317,7 +374,7 @@ export async function signUpWithRelayBackend(input: {
   | { ok: false; message: string; status: number }
 > {
   const fetcher = input.fetchFn ?? globalThis.fetch;
-  const apiBaseUrl = (input.apiBaseUrl ?? getDefaultApiBaseUrl()).replace(/\/+$/, "");
+  const apiBaseUrl = resolveFrontendApiBaseUrl(input.apiBaseUrl);
 
   try {
     const res = await fetcher(`${apiBaseUrl}/api/v1/auth/sign-up`, {
@@ -390,7 +447,7 @@ export async function resetPasswordWithRelayBackend(input: {
   fetchFn?: typeof fetch;
 }): Promise<{ ok: true; message: string } | { ok: false; message: string }> {
   const fetcher = input.fetchFn ?? globalThis.fetch;
-  const apiBaseUrl = (input.apiBaseUrl ?? getDefaultApiBaseUrl()).replace(/\/+$/, "");
+  const apiBaseUrl = resolveFrontendApiBaseUrl(input.apiBaseUrl);
 
   try {
     const res = await fetcher(`${apiBaseUrl}/api/v1/auth/reset-password`, {
@@ -429,7 +486,7 @@ export async function signOutWithRelayBackend(
   clearStoredAuthSession();
   if (!current) return;
   try {
-    const baseUrl = (current.apiBaseUrl || getDefaultApiBaseUrl()).replace(/\/+$/, "");
+    const baseUrl = resolveFrontendApiBaseUrl(current.apiBaseUrl);
     await fetchFn(`${baseUrl}/api/v1/auth/sign-out`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },

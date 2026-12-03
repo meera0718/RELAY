@@ -57,6 +57,7 @@ export interface PreservationCoordinatorDeps {
   fetchFn?: typeof fetch;
   getAccessToken?: () => Promise<string | null>;
   refreshAccessToken?: () => Promise<string | null>;
+  getApiBaseUrl?: () => Promise<string | null>;
   onUploadConflict?: (info: {
     localSnapshotId: string;
     sessionId: string;
@@ -498,8 +499,24 @@ export function createPreservationCoordinator(
         continue;
       }
 
+      const activeApiBaseUrl = deps.getApiBaseUrl
+        ? (await deps.getApiBaseUrl().catch(() => null))?.trim()
+        : undefined;
+      let configuredCloudUrl: string | undefined;
+      if (!activeApiBaseUrl) {
+        const currentState = await loadState();
+        if (currentState.cloudTarget.enabled && currentState.cloudTarget.apiBaseUrl?.trim()) {
+          configuredCloudUrl = currentState.cloudTarget.apiBaseUrl.trim();
+        }
+      }
+      const targetApiBaseUrl = (
+        activeApiBaseUrl ||
+        configuredCloudUrl ||
+        item.apiBaseUrl.trim()
+      ).replace(/\/+$/, "");
+
       let submission = await submitSnapshotPayload({
-        apiBaseUrl: item.apiBaseUrl,
+        apiBaseUrl: targetApiBaseUrl,
         sessionId: item.sessionId,
         idempotencyKey: item.idempotencyKey,
         payloadJson: JSON.stringify(snapshotRecord.backendPayload),
@@ -510,7 +527,7 @@ export function createPreservationCoordinator(
         const refreshedToken = await deps.refreshAccessToken();
         if (refreshedToken && refreshedToken.trim()) {
           submission = await submitSnapshotPayload({
-            apiBaseUrl: item.apiBaseUrl,
+            apiBaseUrl: targetApiBaseUrl,
             sessionId: item.sessionId,
             idempotencyKey: item.idempotencyKey,
             payloadJson: JSON.stringify(snapshotRecord.backendPayload),
@@ -929,7 +946,12 @@ export function createPreservationCoordinator(
     }
 
     const sessionId = state.cloudTarget.sessionId;
-    const apiBaseUrl = state.cloudTarget.apiBaseUrl;
+    const activeCaptureApiUrl = deps.getApiBaseUrl
+      ? (await deps.getApiBaseUrl().catch(() => null))?.trim()
+      : undefined;
+    const apiBaseUrl = (
+      activeCaptureApiUrl || state.cloudTarget.apiBaseUrl
+    ).replace(/\/+$/, "");
 
     const enqueueAndRecordFailure = async (
       outcome: CloudPreservationOutcome,

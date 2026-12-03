@@ -752,4 +752,131 @@ describe("Stage 24: Reliable Cloud Sync Engine, Auth Lifecycle & Incremental Dow
     expect(outboxAfterRecovery.authPausedCount).toBe(0);
     expect(outboxAfterRecovery.completedCount).toBe(1);
   });
+
+  it("resolves queued snapshot upload destination from the active authenticated environment (Local Dev and Production) even with stale item.apiBaseUrl", async () => {
+    const idb = createMockIndexedDbFactory();
+    const storage = createMemoryStorage();
+    const localStore = createLocalPersistenceStore({ indexedDbFactory: idb.factory });
+    await localStore.initialize();
+
+    let nowMs = Date.parse("2026-12-03T05:00:00.000Z");
+    let online = false;
+    const sessionId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const postedRequests: Array<{ url: string; idempotencyKey: string | null }> = [];
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/sign-in")) {
+        const isProd = url.startsWith("https://relay-backend-onmf.onrender.com");
+        return new Response(
+          JSON.stringify({
+            accessToken: isProd ? "prod-token" : "local-token",
+            refreshToken: isProd ? "prod-refresh" : "local-refresh",
+            expiresAt: new Date(nowMs + 60 * 60_000).toISOString(),
+            user: { id: "11111111-1111-4111-8111-111111111111", email: "user@relay.dev" },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/api/v1/sessions/") && url.endsWith("/snapshots")) {
+        const headers = init?.headers as Record<string, string> | undefined;
+        postedRequests.push({
+          url,
+          idempotencyKey: headers?.["Idempotency-Key"] ?? null,
+        });
+        return new Response(
+          JSON.stringify({ data: { id: `cloud-${postedRequests.length}`, syncStatus: "synced" } }),
+          { status: 201 },
+        );
+      }
+      if (url.includes("/api/v1/sync/snapshots")) {
+        return new Response(JSON.stringify({ data: [], sync: { hasMore: false } }), { status: 200 });
+      }
+      return new Response(null, { status: 404 });
+    };
+
+    const authManager = createExtensionAuthManager({
+      storage,
+      localStore,
+      fetchFn: mockFetch,
+      nowMs: () => nowMs,
+    });
+
+    const coordinator = createPreservationCoordinator({
+      browserApi: createBrowserMock("https://docs.relay.dev/prod-switch"),
+      storage,
+      localStore,
+      fetchFn: mockFetch,
+      getAccessToken: () => authManager.getValidAccessToken(),
+      refreshAccessToken: () => authManager.refreshAccessToken(),
+      getApiBaseUrl: async () => {
+        const status = await authManager.getStatus();
+        return status.authenticated ? status.apiBaseUrl : null;
+      },
+      isOnline: () => online,
+      nowMs: () => nowMs,
+    });
+
+    // 1. Capture while offline on localhost:4000 -> queues outbox item with stale item.apiBaseUrl = http://localhost:4000.
+    await coordinator.updateCloudTarget({
+      enabled: true,
+      apiBaseUrl: "http://localhost:4000",
+      sessionId,
+    });
+    const offlineCapture1 = await coordinator.triggerManualCapture();
+    expect(offlineCapture1.localSnapshotId).not.toBeNull();
+    const initialQueue = await localStore.listOutboxItems();
+    expect(initialQueue).toHaveLength(1);
+    const staleItem = initialQueue[0]!;
+    expect(staleItem.apiBaseUrl).toBe("http://localhost:4000");
+
+    // Switch to authenticated Production session -> uploads queued localhost item to Render preserving queue/snapshot/idempotency metadata.
+    online = true;
+    await authManager.connectWithCredentials({
+      apiBaseUrl: "https://relay-backend-onmf.onrender.com",
+      email: "user@relay.dev",
+      password: "valid-password",
+    });
+
+    const prodRetry = await coordinator.retryOutboxQueue();
+    expect(prodRetry.succeeded).toBe(1);
+    expect(postedRequests[0]).toEqual({
+      url: `https://relay-backend-onmf.onrender.com/api/v1/sessions/${sessionId}/snapshots`,
+      idempotencyKey: staleItem.idempotencyKey,
+    });
+    const completedProdItem = (await localStore.listOutboxItems()).find(
+      (item) => item.queueId === staleItem.queueId,
+    );
+    expect(completedProdItem?.status).toBe("completed");
+    expect(completedProdItem?.snapshotId).toBe(staleItem.snapshotId);
+
+    // 2. Disconnect & queue a new item while cloudTarget had Render URL, then sign into Local Development -> routes to localhost:4000.
+    await authManager.disconnect();
+    online = false;
+    nowMs += 60_000;
+    await coordinator.updateCloudTarget({
+      enabled: true,
+      apiBaseUrl: "https://relay-backend-onmf.onrender.com",
+      sessionId,
+    });
+    const offlineCapture2 = await coordinator.triggerManualCapture();
+    expect(offlineCapture2.localSnapshotId).not.toBeNull();
+    const secondItem = (await localStore.listOutboxItems()).find(
+      (i) => i.queueId !== staleItem.queueId,
+    )!;
+    expect(secondItem.apiBaseUrl).toBe("https://relay-backend-onmf.onrender.com");
+
+    online = true;
+    await authManager.connectWithCredentials({
+      apiBaseUrl: "http://localhost:4000",
+      email: "user@relay.dev",
+      password: "valid-password",
+    });
+    const localRetry = await coordinator.retryOutboxQueue();
+    expect(localRetry.succeeded).toBe(1);
+    expect(postedRequests[1]).toEqual({
+      url: `http://localhost:4000/api/v1/sessions/${sessionId}/snapshots`,
+      idempotencyKey: secondItem.idempotencyKey,
+    });
+  });
 });

@@ -136,6 +136,10 @@ export function createServiceWorkerHandlers(deps: ServiceWorkerDependencies) {
     fetchFn: deps.fetchFn,
     getAccessToken: effectiveGetAccessToken,
     refreshAccessToken: () => authManager.refreshAccessToken(),
+    getApiBaseUrl: async () => {
+      const authStatus = await authManager.getStatus();
+      return authStatus.authenticated ? authStatus.apiBaseUrl : null;
+    },
     onDeviceRevoked: async () => {
       if (deviceManager) {
         await deviceManager.markCurrentIdentityRevoked();

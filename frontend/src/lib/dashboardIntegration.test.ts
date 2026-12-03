@@ -26,6 +26,7 @@ import {
   getConfiguredExtensionId,
   getDefaultApiBaseUrl,
   isAuthSessionExpired,
+  loadStoredAuthSession,
   LOCAL_DEV_API_BASE_URL,
   PRODUCTION_API_BASE_URL,
   PRODUCTION_DASHBOARD_ORIGIN,
@@ -33,9 +34,11 @@ import {
   refreshStoredAuthSession,
   RelayAuthTransientError,
   resetPasswordWithRelayBackend,
+  resolveFrontendApiBaseUrl,
   saveStoredAuthSession,
   setConfiguredExtensionId,
   signInWithRelayBackend,
+  signOutWithRelayBackend,
   signUpWithRelayBackend,
   type RelayLiveAuthSession,
 } from "./relayAuth";
@@ -1840,5 +1843,167 @@ describe("Stage 29: Real Dashboard Integration (Auth, API, Extension Bridge, Tim
       async () => new Response(JSON.stringify({ error: { code: "UNAUTHORIZED" } }), { status: 401 }),
     );
     assert.equal(res401, null);
+  });
+
+  it("forces production Render API URL on non-loopback Vercel host even when env or stored session points to localhost:4000, while keeping localhost:4000 for local development", async () => {
+    const env = process.env as Record<string, string | undefined>;
+    const origApiUrl = env.NEXT_PUBLIC_RELAY_API_URL;
+    const origNodeEnv = env.NODE_ENV;
+    const prevWindow = (globalThis as { window?: unknown }).window;
+    const sessionStore = new Map<string, string>();
+    const localStore = new Map<string, string>();
+    const mockStorage = (store: Map<string, string>) => ({
+      getItem: (k: string) => store.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        store.set(k, v);
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+    });
+
+    try {
+      env.NEXT_PUBLIC_RELAY_API_URL = "http://localhost:4000";
+      env.NODE_ENV = "development";
+
+      assert.equal(
+        getDefaultApiBaseUrl({ hostname: "relay-zh6r.vercel.app" }),
+        PRODUCTION_API_BASE_URL,
+      );
+      assert.equal(
+        resolveFrontendApiBaseUrl("http://localhost:4000/", { hostname: "relay-zh6r.vercel.app" }),
+        PRODUCTION_API_BASE_URL,
+      );
+      assert.equal(
+        getDefaultApiBaseUrl({ hostname: "localhost" }),
+        LOCAL_DEV_API_BASE_URL,
+      );
+      assert.equal(
+        resolveFrontendApiBaseUrl("http://localhost:4000/", { hostname: "localhost" }),
+        LOCAL_DEV_API_BASE_URL,
+      );
+
+      // Simulate browser running on https://relay-zh6r.vercel.app with a stale stored localhost session.
+      (globalThis as { window?: unknown }).window = {
+        location: { hostname: "relay-zh6r.vercel.app", origin: PRODUCTION_DASHBOARD_ORIGIN },
+        sessionStorage: mockStorage(sessionStore),
+        localStorage: mockStorage(localStore),
+      };
+
+      const staleSession: RelayLiveAuthSession = {
+        accessToken: "token-live",
+        refreshToken: "refresh-live",
+        expiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+        apiBaseUrl: LOCAL_DEV_API_BASE_URL,
+        user: { id: "user-1", email: "user123@gmail.com" },
+      };
+      saveStoredAuthSession(staleSession, true);
+
+      const loadedOnVercel = loadStoredAuthSession();
+      assert.equal(loadedOnVercel?.apiBaseUrl, PRODUCTION_API_BASE_URL);
+      assert.equal(loadedOnVercel?.accessToken, "token-live");
+      assert.equal(loadedOnVercel?.refreshToken, "refresh-live");
+
+      const requestedUrls: string[] = [];
+      const mockFetch: typeof fetch = async (input) => {
+        const url = typeof input === "string" ? input : input.toString();
+        requestedUrls.push(url);
+        if (url.endsWith("/api/v1/auth/sign-in")) {
+          return new Response(
+            JSON.stringify({
+              accessToken: "signed-in-token",
+              refreshToken: "signed-in-refresh",
+              expiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+              user: { id: "user-1", email: "user123@gmail.com" },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/api/v1/auth/refresh")) {
+          return new Response(
+            JSON.stringify({
+              accessToken: "rotated-token",
+              refreshToken: "rotated-refresh",
+              expiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.includes("/api/v1/sync/snapshots")) {
+          return new Response(
+            JSON.stringify({ data: [], sync: { hasMore: false, totalCount: 0 } }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ data: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      };
+
+      const signInRes = await signInWithRelayBackend({
+        email: "user123@gmail.com",
+        password: "secret",
+        rememberSession: true,
+        fetchFn: mockFetch,
+      });
+      assert.equal(signInRes.ok, true);
+      if (signInRes.ok) {
+        assert.equal(signInRes.session.apiBaseUrl, PRODUCTION_API_BASE_URL);
+      }
+
+      const refreshed = await refreshStoredAuthSession(
+        { ...staleSession, expiresAt: new Date(Date.now() - 60_000).toISOString() },
+        mockFetch,
+      );
+      assert.equal(refreshed?.apiBaseUrl, PRODUCTION_API_BASE_URL);
+
+      const client = createRelayApiClient({
+        getSession: () => staleSession,
+        fetchFn: mockFetch,
+      });
+      await client.listWorkspaces();
+      await client.listSessions("ws-1");
+      await client.listWorkspaceSnapshots("ws-1");
+      await client.listDevices();
+      await client.listConflicts("ws-1");
+      await client.listSyncActivities("ws-1");
+      await signOutWithRelayBackend(staleSession, mockFetch);
+
+      assert.equal(requestedUrls.length, 9);
+      for (const url of requestedUrls) {
+        assert.equal(url.startsWith(`${PRODUCTION_API_BASE_URL}/api/v1/`), true, `Expected Render URL, got ${url}`);
+      }
+
+      // Local development must continue targeting http://localhost:4000.
+      (globalThis as { window?: unknown }).window = {
+        location: { hostname: "localhost", origin: "http://localhost:3000" },
+        sessionStorage: mockStorage(sessionStore),
+        localStorage: mockStorage(localStore),
+      };
+      requestedUrls.length = 0;
+      const localClient = createRelayApiClient({
+        getSession: () => staleSession,
+        fetchFn: mockFetch,
+      });
+      await localClient.listWorkspaces();
+      assert.equal(requestedUrls[0], `${LOCAL_DEV_API_BASE_URL}/api/v1/workspaces?limit=20`);
+    } finally {
+      if (prevWindow === undefined) {
+        delete (globalThis as { window?: unknown }).window;
+      } else {
+        (globalThis as { window?: unknown }).window = prevWindow;
+      }
+      if (origApiUrl === undefined) {
+        delete env.NEXT_PUBLIC_RELAY_API_URL;
+      } else {
+        env.NEXT_PUBLIC_RELAY_API_URL = origApiUrl;
+      }
+      if (origNodeEnv === undefined) {
+        delete env.NODE_ENV;
+      } else {
+        env.NODE_ENV = origNodeEnv;
+      }
+    }
   });
 });
