@@ -1,6 +1,7 @@
 export {
   DEFAULT_MAX_SERIALIZED_BYTES,
   mapTriggerToBackendTrigger,
+  serializeBackendPayloadDeterministically,
   serializeCapturedState,
 } from "./serializer.js";
 export type {

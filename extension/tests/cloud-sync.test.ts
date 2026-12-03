@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { createPreservationCoordinator } from "../../features/automatic-preservation/scheduler.js";
 import { createCloudSyncEngine, createExtensionAuthManager } from "../../features/cloud-sync/index.js";
 import { createLocalPersistenceStore } from "../../features/local-persistence/repository.js";
+import { serializeCapturedState } from "../../features/state-serialization/index.js";
 import { createMockIndexedDbFactory } from "./mock-idb.js";
 
 async function sha256(text: string): Promise<string> {
@@ -878,5 +879,297 @@ describe("Stage 24: Reliable Cloud Sync Engine, Auth Lifecycle & Incremental Dow
       url: `http://localhost:4000/api/v1/sessions/${sessionId}/snapshots`,
       idempotencyKey: secondItem.idempotencyKey,
     });
+  });
+
+  it("preserves dead-letter snapshots during retention, verifies deterministic payload checksums, recovers valid or already-remote outbox items, and avoids false sync_failed for archived evicted tombstones", async () => {
+    const idb = createMockIndexedDbFactory();
+    const storage = createMemoryStorage();
+    const localStore = createLocalPersistenceStore({
+      indexedDbFactory: idb.factory,
+      retentionPolicy: {
+        maxSnapshots: 2,
+        maxTotalBytes: 2 * 1024 * 1024,
+        preserveRecentCount: 1,
+      },
+    });
+    await localStore.initialize();
+
+    const sessionId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+    const workspaceId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+
+    const buildArtifact = async (nonce: string, domain: string) => {
+      const outcome = await serializeCapturedState(
+        {
+          capturedAt: "2026-12-03T10:00:00.000Z",
+          captureMode: "full",
+          partialCapture: false,
+          partialReasons: [],
+          windowCount: 1,
+          tabCount: 1,
+          omittedTabCount: 0,
+          redactedUrlCount: 0,
+          activeWindowId: 1,
+          activeTabId: 10,
+          windows: [
+            {
+              windowId: 1,
+              type: "normal",
+              focused: true,
+              state: "normal",
+              activeTabId: 10,
+              tabCount: 1,
+              tabs: [
+                {
+                  tabId: 10,
+                  windowId: 1,
+                  index: 0,
+                  url: `https://${domain}/page-${nonce}`,
+                  title: `Page ${nonce}`,
+                  active: true,
+                  pinned: false,
+                  status: "complete",
+                  discarded: false,
+                  openerTabId: null,
+                },
+              ],
+            },
+          ],
+        },
+        { trigger: "manual", idempotencyNonce: nonce },
+      );
+      expect(outcome.ok).toBe(true);
+      if (!outcome.ok) throw new Error("Serialization failed");
+      return outcome.artifact;
+    };
+
+    // 1. Dead-lettered snapshot must NOT be evicted even when newer snapshots exceed maxSnapshots=2.
+    const a1 = await buildArtifact("01", "keep.relay.dev");
+    const saved1 = await localStore.saveSnapshotLocalFirst({
+      artifact: a1,
+      sessionId,
+      isProtectedRecoveryPoint: false,
+      nowIso: "2026-12-03T10:00:00.000Z",
+    });
+    const q1 = await localStore.enqueueUpload({
+      snapshotId: saved1.id,
+      idempotencyKey: saved1.idempotencyKey,
+      sessionId,
+      apiBaseUrl: "http://localhost:4000",
+      nowIso: "2026-12-03T10:00:00.000Z",
+    });
+    await localStore.recordOutboxAttemptResult({
+      queueId: q1.queueId,
+      outcome: "dead_letter",
+      errorCategory: "error",
+      errorMessage: "Simulated pre-fix failure",
+    });
+
+    const a2 = await buildArtifact("02", "newer1.relay.dev");
+    await localStore.saveSnapshotLocalFirst({
+      artifact: a2,
+      sessionId,
+      isProtectedRecoveryPoint: false,
+      nowIso: "2026-12-03T10:01:00.000Z",
+    });
+    const a3 = await buildArtifact("03", "newer2.relay.dev");
+    await localStore.saveSnapshotLocalFirst({
+      artifact: a3,
+      sessionId,
+      isProtectedRecoveryPoint: false,
+      nowIso: "2026-12-03T10:02:00.000Z",
+    });
+
+    // Simulate property-order shuffle on backendPayload in IDB; deterministic verification still passes.
+    const fetched1 = await localStore.getSnapshotById(saved1.id);
+    expect(fetched1).not.toBeNull();
+    if (fetched1) {
+      fetched1.backendPayload = {
+        scrollPositionSaved: fetched1.backendPayload.scrollPositionSaved,
+        formDraftCount: fetched1.backendPayload.formDraftCount,
+        preservedTabs: fetched1.backendPayload.preservedTabs.map((t) => ({
+          windowId: t.windowId,
+          pinned: t.pinned,
+          active: t.active,
+          title: t.title,
+          url: t.url,
+        })),
+        trigger: fetched1.backendPayload.trigger,
+        description: fetched1.backendPayload.description,
+        name: fetched1.backendPayload.name,
+      };
+      const verifiedShuffled = await localStore.getSnapshotById(saved1.id);
+      expect(verifiedShuffled?.id).toBe(saved1.id);
+    }
+
+    // 2. Simulate two historical missing-local items: one already uploaded on Render, one absent everywhere.
+    const qRemoteAlready = await localStore.enqueueUpload({
+      snapshotId: "00000000-0000-4000-8000-0000000000aa",
+      idempotencyKey: "idem-already-on-render",
+      sessionId,
+      apiBaseUrl: "http://localhost:4000",
+      nowIso: "2026-12-03T09:50:00.000Z",
+    });
+    await localStore.recordOutboxAttemptResult({
+      queueId: qRemoteAlready.queueId,
+      outcome: "dead_letter",
+      errorCategory: "error",
+      errorMessage: "Local snapshot missing or failed integrity verification",
+    });
+
+    const qEvictedHistory = await localStore.enqueueUpload({
+      snapshotId: "00000000-0000-4000-8000-0000000000bb",
+      idempotencyKey: "idem-evicted-before-fix",
+      sessionId,
+      apiBaseUrl: "http://localhost:4000",
+      nowIso: "2026-12-03T09:55:00.000Z",
+    });
+    await localStore.recordOutboxAttemptResult({
+      queueId: qEvictedHistory.queueId,
+      outcome: "dead_letter",
+      errorCategory: "error",
+      errorMessage: "Local snapshot missing or failed integrity verification",
+    });
+
+    const authManager = createExtensionAuthManager({
+      storage,
+      localStore,
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            accessToken: "prod-access-token",
+            refreshToken: "prod-refresh-token",
+            expiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+            user: { id: "11111111-1111-4111-8111-111111111111", email: "user@relay.dev" },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+    });
+    const authRes = await authManager.connectWithCredentials({
+      apiBaseUrl: "https://relay-backend-onmf.onrender.com",
+      email: "user@relay.dev",
+      password: "valid-password",
+    });
+    expect(authRes.ok).toBe(true);
+
+    const uploadedUrls: string[] = [];
+    const storageObj = {
+      schemaVersion: 1 as const,
+      workspaceId,
+      sessionId,
+      parentSnapshotId: null,
+      name: "Remote Existing",
+      description: "",
+      trigger: "manual" as const,
+      tabCount: 1,
+      formDraftCount: 0,
+      scrollPositionSaved: false,
+      preservedTabs: [
+        {
+          url: "https://docs.relay.dev/existing",
+          title: "Existing",
+          active: true,
+          pinned: false,
+          windowId: "1",
+        },
+      ],
+    };
+    const remoteExistingChecksum = await sha256(JSON.stringify(storageObj));
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url.endsWith(`/api/v1/sessions/${sessionId}/snapshots`) && init?.method === "POST") {
+        uploadedUrls.push(url);
+        return new Response(
+          JSON.stringify({ data: { id: "cloud-snap-recovered-1", syncStatus: "synced" } }),
+          { status: 201, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/v1/sync/snapshots")) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: "cloud-snap-already-remote",
+                workspaceId,
+                sessionId,
+                deviceId: "dev-1",
+                deviceLabel: "Primary",
+                parentSnapshotId: null,
+                idempotencyKey: "idem-already-on-render",
+                name: "Remote Existing",
+                description: "",
+                trigger: "manual",
+                tabCount: 1,
+                formDraftCount: 0,
+                scrollPositionSaved: false,
+                sizeBytes: 120,
+                checksumSha256: remoteExistingChecksum,
+                syncStatus: "synced",
+                createdAt: "2026-12-03T09:50:00.000Z",
+              },
+            ],
+            sync: { hasMore: false, totalCount: 1 },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      if (url.includes("/api/v1/snapshots/cloud-snap-already-remote/payload")) {
+        return new Response(
+          JSON.stringify({
+            data: {
+              snapshotId: "cloud-snap-already-remote",
+              ...storageObj,
+              sizeBytes: 256,
+              checksumSha256: remoteExistingChecksum,
+              capturedAt: "2026-12-03T09:50:00.000Z",
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    };
+
+    const coordinator = createPreservationCoordinator({
+      browserApi: {
+        windows: {
+          WINDOW_ID_NONE: -1,
+          getAll: async () => [],
+        },
+      } as unknown as Parameters<typeof createPreservationCoordinator>[0]["browserApi"],
+      storage,
+      localStore,
+      fetchFn: mockFetch,
+      getAccessToken: () => authManager.getValidAccessToken(),
+      getApiBaseUrl: () => authManager.getApiBaseUrl(),
+    });
+    const syncEngine = createCloudSyncEngine({
+      localStore,
+      coordinator,
+      authManager,
+      fetchFn: mockFetch,
+    });
+
+    const report = await syncEngine.runFullSync({ currentDeviceId: "dev-1", workspaceId });
+    expect(report).toMatchObject({
+      ok: true,
+      status: "synced",
+      uploadedCount: 1,
+      uploadFailedCount: 0,
+    });
+    expect(report.uploadFailedCount).toBe(0);
+    expect(uploadedUrls).toEqual([
+      `https://relay-backend-onmf.onrender.com/api/v1/sessions/${sessionId}/snapshots`,
+    ]);
+
+    const itemsAfter = await localStore.listOutboxItems();
+    expect(itemsAfter.find((i) => i.queueId === q1.queueId)?.status).toBe("completed");
+    expect(itemsAfter.find((i) => i.queueId === qRemoteAlready.queueId)?.status).toBe("completed");
+    const archivedItem = itemsAfter.find((i) => i.queueId === qEvictedHistory.queueId);
+    expect(archivedItem?.status).toBe("dead_letter");
+    expect(archivedItem?.lastErrorCategory).toBe("local_snapshot_missing");
+
+    const summaryAfter = await localStore.getOutboxSummary();
+    expect(summaryAfter.unrecoverableCount).toBe(1);
+    expect(summaryAfter.deadLetterCount - (summaryAfter.unrecoverableCount ?? 0)).toBe(0);
   });
 });

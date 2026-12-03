@@ -147,6 +147,11 @@ export type OutboxItemStatus =
   | "completed"
   | "dead_letter";
 
+export type OutboxErrorCategory =
+  | CloudPreservationOutcome
+  | "local_snapshot_missing"
+  | "integrity_error";
+
 export interface OutboxQueueItem {
   queueId: string;
   snapshotId: string;
@@ -159,7 +164,7 @@ export interface OutboxQueueItem {
   maxRetries: number;
   nextRetryAt: string;
   status: OutboxItemStatus;
-  lastErrorCategory: CloudPreservationOutcome | null;
+  lastErrorCategory: OutboxErrorCategory | null;
   lastErrorMessage: string | null;
 }
 
@@ -169,6 +174,7 @@ export interface OutboxSummary {
   retryScheduledCount: number;
   authPausedCount: number;
   deadLetterCount: number;
+  unrecoverableCount?: number;
   completedCount: number;
   lastErrorMessage?: string | null;
   lastErrorCategory?: string | null;

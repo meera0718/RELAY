@@ -9,6 +9,7 @@ import type {
   CanonicalWindowRecord,
   SerializedSnapshotArtifact,
 } from "../state-serialization/types.js";
+import { serializeBackendPayloadDeterministically } from "../state-serialization/index.js";
 import type { ExtensionAuthManager } from "./auth.js";
 import type {
   CloudSyncExecutionReport,
@@ -260,7 +261,7 @@ async function buildArtifactFromRemotePayload(
   };
 
   const canonicalJson = JSON.stringify(canonical);
-  const backendPayloadJson = JSON.stringify(backendPayload);
+  const backendPayloadJson = serializeBackendPayloadDeterministically(backendPayload);
   const [checksumSha256, stateFingerprint] = await Promise.all([
     computeSha256Hex(backendPayloadJson),
     computeSha256Hex(canonicalJson),
@@ -676,6 +677,54 @@ export function createCloudSyncEngine(deps: {
       offset += items.length;
     }
 
+    // Reconcile any uncompleted outbox items whose idempotencyKey already exists on the backend.
+    const currentOutbox = await deps.localStore.listOutboxItems();
+    const uncompletedOutbox = currentOutbox.filter((item) => item.status !== "completed");
+    if (uncompletedOutbox.length > 0) {
+      const remoteByIdem = new Map<string, RemoteSyncSnapshotMetadata>();
+      for (const remote of discoveredRemote) {
+        remoteByIdem.set(remote.idempotencyKey, remote);
+      }
+
+      const needsUnCursoredLookup =
+        cursorForRun !== null &&
+        uncompletedOutbox.some((item) => !remoteByIdem.has(item.idempotencyKey));
+      if (needsUnCursoredLookup) {
+        const fallbackParams = new URLSearchParams({
+          limit: "100",
+          offset: "0",
+        });
+        if (options?.workspaceId) {
+          fallbackParams.set("workspaceId", options.workspaceId);
+        }
+        const fallbackRes = await authorizedFetch(
+          `${baseUrl}/api/v1/sync/snapshots?${fallbackParams.toString()}`,
+        ).catch(() => null);
+        if (fallbackRes?.ok) {
+          const fallbackJson = (await fallbackRes.json().catch(() => null)) as {
+            data?: RemoteSyncSnapshotMetadata[];
+          } | null;
+          if (Array.isArray(fallbackJson?.data)) {
+            for (const remote of fallbackJson.data) {
+              remoteByIdem.set(remote.idempotencyKey, remote);
+            }
+          }
+        }
+      }
+
+      for (const item of uncompletedOutbox) {
+        const matched = remoteByIdem.get(item.idempotencyKey);
+        if (matched) {
+          await deps.localStore.recordOutboxAttemptResult({
+            queueId: item.queueId,
+            outcome: "completed",
+            cloudSnapshotId: matched.id,
+            nowMs: getNowMs(),
+          });
+        }
+      }
+    }
+
     // Step 3: Reconcile local + outbox + remote state before importing.
     const [localSnapshots, outboxSummary] = await Promise.all([
       deps.localStore.listAllSnapshotRecords(),
@@ -727,12 +776,23 @@ export function createCloudSyncEngine(deps: {
       });
     }
 
-    const hadFailures = uploadResult.failed > 0 || rejectedPayloadCount > 0;
+    const postOutboxSummary = await deps.localStore.getOutboxSummary();
+    const actionableUploadFailures =
+      postOutboxSummary.pendingCount +
+      postOutboxSummary.retryScheduledCount +
+      postOutboxSummary.inFlightCount +
+      postOutboxSummary.authPausedCount +
+      Math.max(
+        0,
+        postOutboxSummary.deadLetterCount -
+          (postOutboxSummary.unrecoverableCount ?? 0),
+      );
+    const hadFailures = actionableUploadFailures > 0 || rejectedPayloadCount > 0;
     const status: SyncCursorState["lastSyncStatus"] = hadFailures
       ? "partial"
       : "synced";
     const message = hadFailures
-      ? `Synced (${uploadResult.succeeded} up, ${downloadedCount} down, ${uploadResult.failed + rejectedPayloadCount} deferred/rejected)`
+      ? `Synced (${uploadResult.succeeded} up, ${downloadedCount} down, ${actionableUploadFailures + rejectedPayloadCount} deferred/rejected)`
       : `Cloud sync complete (${uploadResult.succeeded} up, ${downloadedCount} down)`;
 
     await saveCursorState({
@@ -751,7 +811,7 @@ export function createCloudSyncEngine(deps: {
       status,
       message,
       uploadedCount: uploadResult.succeeded,
-      uploadFailedCount: uploadResult.failed,
+      uploadFailedCount: actionableUploadFailures,
       downloadedCount,
       skippedDuplicateCount,
       rejectedPayloadCount,

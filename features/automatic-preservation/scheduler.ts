@@ -6,6 +6,7 @@ import {
 import type { LocalPersistenceStore } from "../local-persistence/repository.js";
 import { LocalPersistenceError } from "../local-persistence/types.js";
 import {
+  serializeBackendPayloadDeterministically,
   serializeCapturedState,
   type CanonicalTrigger,
 } from "../state-serialization/index.js";
@@ -481,23 +482,66 @@ export function createPreservationCoordinator(
       await deps.localStore.markOutboxInFlight(item.queueId, nowIso);
 
       let snapshotRecord = null;
+      let integrityFailed = false;
       try {
         snapshotRecord = await deps.localStore.getSnapshotById(item.snapshotId);
-      } catch {
+      } catch (err) {
+        if (err instanceof LocalPersistenceError && err.code === "INTEGRITY_ERROR") {
+          integrityFailed = true;
+        }
         snapshotRecord = null;
+      }
+
+      if (!snapshotRecord && !integrityFailed) {
+        try {
+          snapshotRecord = await deps.localStore.findSnapshotByIdempotencyKey(
+            item.idempotencyKey,
+          );
+        } catch (err) {
+          if (err instanceof LocalPersistenceError && err.code === "INTEGRITY_ERROR") {
+            integrityFailed = true;
+          }
+          snapshotRecord = null;
+        }
       }
 
       if (!snapshotRecord) {
         await deps.localStore.recordOutboxAttemptResult({
           queueId: item.queueId,
           outcome: "dead_letter",
-          errorCategory: "error",
-          errorMessage: "Local snapshot missing or failed integrity verification",
+          errorCategory: integrityFailed ? "integrity_error" : "local_snapshot_missing",
+          errorMessage: integrityFailed
+            ? "Local snapshot failed integrity verification"
+            : "Local snapshot no longer present in local storage",
           nowMs,
         });
         failed += 1;
         continue;
       }
+
+      if (snapshotRecord.localStatus === "synced" && snapshotRecord.cloudSnapshotId) {
+        await deps.localStore.recordOutboxAttemptResult({
+          queueId: item.queueId,
+          outcome: "completed",
+          cloudSnapshotId: snapshotRecord.cloudSnapshotId,
+          nowMs,
+        });
+        const currentState = await loadState();
+        await saveState({
+          ...currentState,
+          lastSnapshotId: snapshotRecord.cloudSnapshotId,
+          lastSuccessfulCloudSyncAt: currentState.lastSuccessfulCloudSyncAt ?? nowIso,
+          cloudOutcome: "preserved",
+          lastCaptureStatus: "cloud_preserved",
+          lastCaptureMessage: "Queued snapshot confirmed synced to private cloud",
+        });
+        succeeded += 1;
+        continue;
+      }
+
+      const payloadJson = serializeBackendPayloadDeterministically(
+        snapshotRecord.backendPayload,
+      );
 
       const activeApiBaseUrl = deps.getApiBaseUrl
         ? (await deps.getApiBaseUrl().catch(() => null))?.trim()
@@ -519,7 +563,7 @@ export function createPreservationCoordinator(
         apiBaseUrl: targetApiBaseUrl,
         sessionId: item.sessionId,
         idempotencyKey: item.idempotencyKey,
-        payloadJson: JSON.stringify(snapshotRecord.backendPayload),
+        payloadJson,
         accessToken: accessToken.trim(),
       });
 
@@ -530,7 +574,7 @@ export function createPreservationCoordinator(
             apiBaseUrl: targetApiBaseUrl,
             sessionId: item.sessionId,
             idempotencyKey: item.idempotencyKey,
-            payloadJson: JSON.stringify(snapshotRecord.backendPayload),
+            payloadJson,
             accessToken: refreshedToken.trim(),
           });
         }
@@ -1342,6 +1386,30 @@ export function createPreservationCoordinator(
     },
 
     processOutboxQueue,
+
+    async markCloudSyncHealthy(syncedAtIso?: string): Promise<void> {
+      const current = await loadState();
+      const timestamp = syncedAtIso ?? new Date(getNowMs()).toISOString();
+      const shouldUpdateStatus =
+        current.lastCaptureStatus === "cloud_failed" ||
+        current.cloudOutcome !== "preserved";
+      if (!shouldUpdateStatus && current.lastSuccessfulCloudSyncAt) {
+        return;
+      }
+      await saveState({
+        ...current,
+        lastSuccessfulCloudSyncAt: timestamp,
+        cloudOutcome: "preserved",
+        lastCaptureStatus:
+          current.lastCaptureStatus === "cloud_failed"
+            ? "cloud_preserved"
+            : current.lastCaptureStatus,
+        lastCaptureMessage:
+          current.lastCaptureStatus === "cloud_failed"
+            ? "Cloud synchronization restored"
+            : current.lastCaptureMessage,
+      });
+    },
 
     isSyncing(): boolean {
       return activeOutboxDrain !== null || activeRetryPromise !== null;

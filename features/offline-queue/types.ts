@@ -1,5 +1,8 @@
-import type { CloudPreservationOutcome } from "../automatic-preservation/types.js";
-import type { OutboxItemStatus, OutboxSummary } from "../local-persistence/types.js";
+import type {
+  OutboxErrorCategory,
+  OutboxItemStatus,
+  OutboxSummary,
+} from "../local-persistence/types.js";
 
 export interface OutboxItemDiagnostic {
   queueId: string;
@@ -10,7 +13,7 @@ export interface OutboxItemDiagnostic {
   maxRetries: number;
   nextRetryAt: string;
   isDueNow: boolean;
-  lastErrorCategory: CloudPreservationOutcome | null;
+  lastErrorCategory: OutboxErrorCategory | null;
   lastErrorMessage: string | null;
 }
 

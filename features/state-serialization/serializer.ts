@@ -31,6 +31,29 @@ const TRIGGER_LABELS: Record<CanonicalTrigger, string> = {
   periodic: "Periodic Preservation",
 };
 
+export function serializeBackendPayloadDeterministically(
+  payload: BackendSnapshotCreatePayload,
+): string {
+  const normalizedTabs: BackendPreservedTabPayload[] = Array.isArray(payload.preservedTabs)
+    ? payload.preservedTabs.map((tab) => ({
+        url: tab.url,
+        title: tab.title,
+        active: Boolean(tab.active),
+        pinned: Boolean(tab.pinned),
+        windowId: tab.windowId,
+      }))
+    : [];
+  const normalized: BackendSnapshotCreatePayload = {
+    name: payload.name,
+    description: payload.description,
+    trigger: payload.trigger,
+    preservedTabs: normalizedTabs,
+    formDraftCount: payload.formDraftCount,
+    scrollPositionSaved: payload.scrollPositionSaved,
+  };
+  return JSON.stringify(normalized);
+}
+
 export function mapTriggerToBackendTrigger(
   trigger: CanonicalTrigger,
 ): BackendSnapshotTrigger {
@@ -236,7 +259,7 @@ export async function serializeCapturedState(
   const encoder = new TextEncoder();
   const canonicalJson = JSON.stringify(canonical);
   const canonicalBytes = encoder.encode(canonicalJson);
-  const backendPayloadJson = JSON.stringify(backendPayload);
+  const backendPayloadJson = serializeBackendPayloadDeterministically(backendPayload);
   const backendPayloadBytes = encoder.encode(backendPayloadJson);
 
   if (

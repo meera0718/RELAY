@@ -371,7 +371,11 @@ function renderStorageAndOutbox(
     outbox.pendingCount + outbox.retryScheduledCount + outbox.inFlightCount;
   getRequiredElement<HTMLSpanElement>("storage-pending").textContent = String(activePending);
 
-  const pausedOrDead = outbox.authPausedCount + outbox.deadLetterCount;
+  const actionableDeadLetter = Math.max(
+    0,
+    outbox.deadLetterCount - (outbox.unrecoverableCount ?? 0),
+  );
+  const pausedOrDead = outbox.authPausedCount + actionableDeadLetter;
   getRequiredElement<HTMLSpanElement>("storage-paused").textContent = String(pausedOrDead);
 
   const totalActionable = activePending + pausedOrDead;
@@ -393,7 +397,11 @@ function renderStorageAndOutbox(
     retryBtn.textContent = "Retry Queue";
     retryBtn.title = "No pending uploads";
     if (feedbackEl) {
-      feedbackEl.textContent = options?.feedbackMessage || "No pending uploads";
+      feedbackEl.textContent =
+        options?.feedbackMessage ||
+        ((outbox.unrecoverableCount ?? 0) > 0
+          ? `No pending uploads (${outbox.unrecoverableCount} historical evicted item(s) archived)`
+          : "No pending uploads");
     }
     return;
   }
@@ -905,7 +913,7 @@ async function initPopup(): Promise<void> {
     renderCloudSyncSection(status.auth, status.sync, {
       lastSuccessfulCloudSyncAt: status.preservation.lastSuccessfulCloudSyncAt,
       remoteSnapshotCount: status.remoteSnapshotCount ?? status.remoteSnapshots.length,
-      lastSyncError: status.lastSyncError ?? status.outbox.lastErrorMessage ?? null,
+      lastSyncError: status.lastSyncError ?? null,
       online: status.networkSyncStatus?.online,
     });
     renderDevicesSection(status.device, status.devices, status.remoteSnapshots, {
@@ -1309,9 +1317,17 @@ async function initPopup(): Promise<void> {
           (res.data.succeeded > 0
             ? `Retried and synced ${res.data.succeeded} queued upload(s).`
             : "No pending uploads.");
+        const remainingDead = Math.max(
+          0,
+          res.data.outbox.deadLetterCount - (res.data.outbox.unrecoverableCount ?? 0),
+        );
+        const remainingPending =
+          res.data.outbox.pendingCount +
+          res.data.outbox.retryScheduledCount +
+          res.data.outbox.inFlightCount;
         if (
           res.data.blockedReason === "auth_required" ||
-          (res.data.blockedReason !== "offline" && res.data.failed > 0)
+          (res.data.blockedReason !== "offline" && remainingDead + remainingPending > 0)
         ) {
           showError(lastRetryFeedback);
         }

@@ -550,13 +550,17 @@ export function createServiceWorkerHandlers(deps: ServiceWorkerDependencies) {
     }
 
     const isSyncingNow = coordinator.isSyncing() || syncEngine.isSyncing();
+    const actionableFailedCount = Math.max(
+      0,
+      outbox.deadLetterCount - (outbox.unrecoverableCount ?? 0),
+    );
     const networkSyncStatus = deriveNetworkSyncStatus({
       online: checkIsOnline(),
       authenticated: auth.authenticated,
       needsReauth: auth.needsReauth,
       syncing: isSyncingNow,
       pendingCount: outbox.pendingCount + outbox.retryScheduledCount + outbox.inFlightCount,
-      failedCount: outbox.deadLetterCount,
+      failedCount: actionableFailedCount,
       authPausedCount: outbox.authPausedCount,
       cloudOutcome: preservation.cloudOutcome,
     });
@@ -692,24 +696,41 @@ export function createServiceWorkerHandlers(deps: ServiceWorkerDependencies) {
       if (msg.type === "relay:retry-outbox") {
         const res = await coordinator.retryOutboxQueue();
         const onlineNow = checkIsOnline();
-        if (res.succeeded > 0 && onlineNow) {
+        if (onlineNow) {
+          const authBeforeSync = await authManager.getStatus().catch(() => null);
           const updatedIdentity = await deviceManager.getOrCreateIdentity().catch(() => null);
-          if (updatedIdentity?.status === "active") {
-            await syncEngine
+          if (authBeforeSync?.authenticated && updatedIdentity?.status === "active") {
+            const syncReport = await syncEngine
               .runFullSync({
                 currentDeviceId: updatedIdentity.registeredDeviceId,
                 workspaceId: updatedIdentity.workspaceId ?? undefined,
               })
-              .catch(() => {});
+              .catch(() => null);
+            if (syncReport?.ok) {
+              await coordinator.markCloudSyncHealthy(syncReport.syncedAt).catch(() => {});
+            }
           }
           cachedRemoteSnapshots = await refreshRemoteSnapshotsCache();
         }
-        const [outbox, storageUsage, auth, preservation] = await Promise.all([
+        const [outbox, storageUsage, auth] = await Promise.all([
           localStore.getOutboxSummary(),
           localStore.getStorageUsage(),
           authManager.getStatus(),
-          coordinator.getState(),
         ]);
+        const actionableDeadLetter = Math.max(
+          0,
+          outbox.deadLetterCount - (outbox.unrecoverableCount ?? 0),
+        );
+        const totalActionable =
+          outbox.pendingCount +
+          outbox.retryScheduledCount +
+          outbox.inFlightCount +
+          outbox.authPausedCount +
+          actionableDeadLetter;
+        if (onlineNow && auth.authenticated && !auth.needsReauth && totalActionable === 0) {
+          await coordinator.markCloudSyncHealthy().catch(() => {});
+        }
+        const latestPreservation = await coordinator.getState();
         const networkSyncStatus = deriveNetworkSyncStatus({
           online: onlineNow,
           authenticated: auth.authenticated,
@@ -717,38 +738,36 @@ export function createServiceWorkerHandlers(deps: ServiceWorkerDependencies) {
           syncing: coordinator.isSyncing() || syncEngine.isSyncing(),
           pendingCount:
             outbox.pendingCount + outbox.retryScheduledCount + outbox.inFlightCount,
-          failedCount: outbox.deadLetterCount,
+          failedCount: actionableDeadLetter,
           authPausedCount: outbox.authPausedCount,
-          cloudOutcome: preservation.cloudOutcome,
+          cloudOutcome: latestPreservation.cloudOutcome,
         });
 
         let blockedReason: "offline" | "auth_required" | null = null;
         let message = "No pending uploads.";
-        const totalRemaining =
-          outbox.pendingCount +
-          outbox.retryScheduledCount +
-          outbox.inFlightCount +
-          outbox.authPausedCount +
-          outbox.deadLetterCount;
 
         if (!onlineNow) {
           blockedReason = "offline";
           message =
-            totalRemaining > 0
-              ? `Browser is offline — ${totalRemaining} pending upload(s) remain saved locally and will retry automatically when online.`
+            totalActionable > 0
+              ? `Browser is offline — ${totalActionable} pending upload(s) remain saved locally and will retry automatically when online.`
               : "Browser is offline — no pending uploads in queue.";
         } else if (outbox.authPausedCount > 0 || auth.needsReauth) {
           blockedReason = "auth_required";
           message =
             "Authentication expired or required — sign in again to upload paused snapshots.";
-        } else if (res.failed > 0 || outbox.deadLetterCount > 0) {
+        } else if (actionableDeadLetter > 0) {
           message = outbox.lastErrorMessage
             ? `Retry did not complete: ${outbox.lastErrorMessage}`
-            : `Retry deferred for ${res.failed || outbox.deadLetterCount} upload(s); local snapshots remain preserved.`;
+            : `Retry deferred for ${actionableDeadLetter} upload(s); local snapshots remain preserved.`;
+        } else if (totalActionable > 0) {
+          message = outbox.lastErrorMessage
+            ? `Retry did not complete: ${outbox.lastErrorMessage}`
+            : `${totalActionable} queued upload(s) remaining.`;
         } else if (res.succeeded > 0) {
-          message = `Retried and synced ${res.succeeded} queued upload(s).${totalRemaining === 0 ? " Queue is clear." : ""}`;
-        } else if (totalRemaining > 0) {
-          message = `${totalRemaining} queued upload(s) remaining.`;
+          message = `Retried and synced ${res.succeeded} queued upload(s). Queue is clear.`;
+        } else if ((outbox.unrecoverableCount ?? 0) > 0) {
+          message = `Queue reconciled (${outbox.unrecoverableCount} historical evicted item(s) archived).`;
         }
 
         return {
@@ -756,7 +775,10 @@ export function createServiceWorkerHandlers(deps: ServiceWorkerDependencies) {
           ok: true,
           type: "relay:retry-outbox",
           data: {
-            ...res,
+            resetCount: res.resetCount,
+            processed: res.processed,
+            succeeded: res.succeeded,
+            failed: totalActionable,
             outbox,
             storageUsage,
             blockedReason,
@@ -854,12 +876,15 @@ export function createServiceWorkerHandlers(deps: ServiceWorkerDependencies) {
         await reconcileCloudSyncAlarm();
         if (boot.ok && checkIsOnline()) {
           await coordinator.retryOutboxQueue().catch(() => {});
-          await syncEngine
+          const syncReport = await syncEngine
             .runFullSync({
               currentDeviceId: boot.deviceId,
               workspaceId: boot.workspaceId ?? undefined,
             })
-            .catch(() => {});
+            .catch(() => null);
+          if (syncReport?.ok) {
+            await coordinator.markCloudSyncHealthy(syncReport.syncedAt).catch(() => {});
+          }
           cachedRemoteSnapshots = await refreshRemoteSnapshotsCache();
           await deviceManager.listDevices().catch(() => {});
         }
@@ -897,6 +922,9 @@ export function createServiceWorkerHandlers(deps: ServiceWorkerDependencies) {
           currentDeviceId: updatedIdentity.registeredDeviceId,
           workspaceId: updatedIdentity.workspaceId ?? undefined,
         });
+        if (report.ok) {
+          await coordinator.markCloudSyncHealthy(report.syncedAt).catch(() => {});
+        }
         cachedRemoteSnapshots = await refreshRemoteSnapshotsCache();
         await deviceManager.listDevices().catch(() => { });
         return {
@@ -1094,10 +1122,13 @@ export function createServiceWorkerHandlers(deps: ServiceWorkerDependencies) {
     if (alarmName === RELAY_CLOUD_SYNC_ALARM_NAME) {
       const identity = await deviceManager.getOrCreateIdentity();
       if (identity.status === "active") {
-        await syncEngine.runFullSync({
+        const syncReport = await syncEngine.runFullSync({
           currentDeviceId: identity.registeredDeviceId,
           workspaceId: identity.workspaceId ?? undefined,
         });
+        if (syncReport.ok) {
+          await coordinator.markCloudSyncHealthy(syncReport.syncedAt).catch(() => {});
+        }
         cachedRemoteSnapshots = await refreshRemoteSnapshotsCache();
         const pres = await coordinator.getState();
         if (pres.settings.deviceMonitoringEnabled) {
@@ -1119,10 +1150,13 @@ export function createServiceWorkerHandlers(deps: ServiceWorkerDependencies) {
     await coordinator.retryOutboxQueue();
     const identity = await deviceManager.getOrCreateIdentity();
     if (identity.status === "active") {
-      await syncEngine.runFullSync({
+      const syncReport = await syncEngine.runFullSync({
         currentDeviceId: identity.registeredDeviceId,
         workspaceId: identity.workspaceId ?? undefined,
       });
+      if (syncReport.ok) {
+        await coordinator.markCloudSyncHealthy(syncReport.syncedAt).catch(() => {});
+      }
       await refreshRemoteSnapshotsCache();
       const pres = await coordinator.getState();
       if (pres.settings.deviceMonitoringEnabled) {

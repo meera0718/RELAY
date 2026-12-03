@@ -1,5 +1,5 @@
-import type { CloudPreservationOutcome } from "../automatic-preservation/types.js";
 import type { SerializedSnapshotArtifact } from "../state-serialization/types.js";
+import { serializeBackendPayloadDeterministically } from "../state-serialization/serializer.js";
 import type {
   TabHistoryRecentMetaRecord,
   TabOpeningEventSource,
@@ -29,6 +29,7 @@ import {
   type LocalConflictRecord,
   type LocalSnapshotStatus,
   type LocalStorageUsageSummary,
+  type OutboxErrorCategory,
   type OutboxItemStatus,
   type OutboxQueueItem,
   type OutboxSummary,
@@ -47,7 +48,7 @@ const BASE_RETRY_DELAY_MS = 60_000;
 const MAX_RETRY_DELAY_MS = 30 * 60_000;
 
 async function computePayloadSha256(jsonText: string): Promise<string> {
-  const bytes = new TextEncoder().encode(jsonText);
+  const bytes = Uint8Array.from(new TextEncoder().encode(jsonText));
   const digestBuffer = await globalThis.crypto.subtle.digest(
     "SHA-256",
     bytes.buffer,
@@ -173,7 +174,7 @@ export interface LocalPersistenceStore {
   recordOutboxAttemptResult(input: {
     queueId: string;
     outcome: "completed" | "retry" | "auth_paused" | "dead_letter";
-    errorCategory?: CloudPreservationOutcome | null;
+    errorCategory?: OutboxErrorCategory | null;
     errorMessage?: string | null;
     cloudSnapshotId?: string | null;
     nowMs?: number;
@@ -266,15 +267,24 @@ export function createLocalPersistenceStore(options?: {
         "Persisted snapshot schema is invalid or corrupt",
       );
     }
-    const recomputed = await computePayloadSha256(
-      JSON.stringify(record.backendPayload),
+    const deterministicJson = serializeBackendPayloadDeterministically(
+      record.backendPayload,
     );
-    if (recomputed !== record.checksumSha256) {
-      throw new LocalPersistenceError(
-        "INTEGRITY_ERROR",
-        `Persisted snapshot ${record.id} failed SHA-256 integrity verification`,
-      );
+    const recomputedDeterministic = await computePayloadSha256(deterministicJson);
+    if (recomputedDeterministic === record.checksumSha256) {
+      return;
     }
+    const rawJson = JSON.stringify(record.backendPayload);
+    if (rawJson !== deterministicJson) {
+      const recomputedRaw = await computePayloadSha256(rawJson);
+      if (recomputedRaw === record.checksumSha256) {
+        return;
+      }
+    }
+    throw new LocalPersistenceError(
+      "INTEGRITY_ERROR",
+      `Persisted snapshot ${record.id} failed SHA-256 integrity verification`,
+    );
   }
 
   async function runRetentionCleanupInTx(
@@ -307,7 +317,7 @@ export function createLocalPersistenceStore(options?: {
 
     const referencedByQueue = new Set<string>();
     for (const item of allOutbox) {
-      if (isQueueItemActiveOrPending(item.status)) {
+      if (item.status !== "completed") {
         referencedByQueue.add(item.snapshotId);
       }
     }
@@ -349,6 +359,8 @@ export function createLocalPersistenceStore(options?: {
       if (
         candidate.isProtectedRecoveryPoint ||
         candidate.localStatus === "restoring" ||
+        candidate.localStatus === "sync_pending" ||
+        candidate.localStatus === "sync_failed" ||
         recentProtectedIds.has(candidate.id) ||
         referencedByQueue.has(candidate.id) ||
         referencedByRecovery.has(candidate.id)
@@ -489,31 +501,58 @@ export function createLocalPersistenceStore(options?: {
           const existingByCloud = allExisting.find(
             (s) => s.cloudSnapshotId === input.cloudSnapshotId,
           );
-          if (existingByCloud) {
-            return { record: existingByCloud, imported: false };
-          }
+          const existingByIdem = existingByCloud
+            ? undefined
+            : allExisting.find(
+                (s) =>
+                  s.idempotencyKey === input.idempotencyKey &&
+                  s.checksumSha256 === input.artifact.checksumSha256,
+              );
 
-          const existingByIdem = allExisting.find(
-            (s) =>
-              s.idempotencyKey === input.idempotencyKey &&
-              s.checksumSha256 === input.artifact.checksumSha256,
-          );
-          if (existingByIdem) {
-            const patched: PersistedSnapshotRecord = {
-              ...existingByIdem,
-              cloudSnapshotId: input.cloudSnapshotId,
-              localStatus: "synced",
-              sourceDeviceId:
-                existingByIdem.sourceDeviceId ?? input.sourceDeviceId,
-              sourceDeviceLabel:
-                existingByIdem.sourceDeviceLabel ?? input.sourceDeviceLabel,
-              parentSnapshotId:
-                existingByIdem.parentSnapshotId ?? input.parentSnapshotId,
-              remoteChecksumSha256: input.remoteChecksumSha256,
-              updatedAt: nowIso,
-            };
-            await idbRequestToPromise(snapStore.put(patched));
-            return { record: patched, imported: false };
+          const snapRecord = existingByCloud
+            ? existingByCloud
+            : existingByIdem
+              ? {
+                  ...existingByIdem,
+                  cloudSnapshotId: input.cloudSnapshotId,
+                  localStatus: "synced" as const,
+                  sourceDeviceId:
+                    existingByIdem.sourceDeviceId ?? input.sourceDeviceId,
+                  sourceDeviceLabel:
+                    existingByIdem.sourceDeviceLabel ?? input.sourceDeviceLabel,
+                  parentSnapshotId:
+                    existingByIdem.parentSnapshotId ?? input.parentSnapshotId,
+                  remoteChecksumSha256: input.remoteChecksumSha256,
+                  updatedAt: nowIso,
+                }
+              : null;
+
+          if (snapRecord) {
+            if (existingByIdem) {
+              await idbRequestToPromise(snapStore.put(snapRecord));
+            }
+            const outboxStore = tx.objectStore(STORE_OUTBOX);
+            const allOutbox = (await idbRequestToPromise(
+              outboxStore.getAll(),
+            )) as OutboxQueueItem[];
+            for (const q of allOutbox) {
+              if (
+                q.status !== "completed" &&
+                (q.idempotencyKey === input.idempotencyKey ||
+                  q.snapshotId === snapRecord.id)
+              ) {
+                await idbRequestToPromise(
+                  outboxStore.put({
+                    ...q,
+                    status: "completed",
+                    lastAttemptAt: nowIso,
+                    lastErrorCategory: null,
+                    lastErrorMessage: null,
+                  }),
+                );
+              }
+            }
+            return { record: snapRecord, imported: false };
           }
 
           const record: PersistedSnapshotRecord = {
@@ -807,11 +846,15 @@ export function createLocalPersistenceStore(options?: {
         retryScheduledCount: 0,
         authPausedCount: 0,
         deadLetterCount: 0,
+        unrecoverableCount: 0,
         completedCount: 0,
         lastErrorMessage: null,
         lastErrorCategory: null,
       };
       let latestErrorTime = "";
+      let latestFallbackErrorTime = "";
+      let fallbackErrorMessage: string | null = null;
+      let fallbackErrorCategory: string | null = null;
       for (const item of all) {
         switch (item.status) {
           case "pending":
@@ -828,6 +871,9 @@ export function createLocalPersistenceStore(options?: {
             break;
           case "dead_letter":
             summary.deadLetterCount += 1;
+            if (item.lastErrorCategory === "local_snapshot_missing") {
+              summary.unrecoverableCount = (summary.unrecoverableCount ?? 0) + 1;
+            }
             break;
           case "completed":
             summary.completedCount += 1;
@@ -835,12 +881,22 @@ export function createLocalPersistenceStore(options?: {
         }
         if (item.status !== "completed" && item.lastErrorMessage) {
           const errTs = item.lastAttemptAt ?? item.createdAt;
-          if (errTs >= latestErrorTime) {
+          if (item.lastErrorCategory === "local_snapshot_missing") {
+            if (errTs >= latestFallbackErrorTime) {
+              latestFallbackErrorTime = errTs;
+              fallbackErrorMessage = item.lastErrorMessage;
+              fallbackErrorCategory = item.lastErrorCategory;
+            }
+          } else if (errTs >= latestErrorTime) {
             latestErrorTime = errTs;
             summary.lastErrorMessage = item.lastErrorMessage;
             summary.lastErrorCategory = item.lastErrorCategory;
           }
         }
+      }
+      if (!summary.lastErrorMessage && fallbackErrorMessage) {
+        summary.lastErrorMessage = fallbackErrorMessage;
+        summary.lastErrorCategory = fallbackErrorCategory;
       }
       return summary;
     },
@@ -974,6 +1030,13 @@ export function createLocalPersistenceStore(options?: {
               !Number.isFinite(Date.parse(item.lastAttemptAt)) ||
               (Number.isFinite(nowMs) &&
                 nowMs - Date.parse(item.lastAttemptAt) >= 60_000));
+          if (
+            (item.status === "dead_letter" &&
+              item.lastErrorCategory === "local_snapshot_missing" &&
+              queueId === undefined)
+          ) {
+            continue;
+          }
           if (
             item.status === "auth_paused" ||
             item.status === "dead_letter" ||
