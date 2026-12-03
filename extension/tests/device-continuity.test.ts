@@ -371,4 +371,137 @@ describe("Stage 25: Cross-Device Continuity, Device Registration & Revocation", 
     const errRes = await deviceManager.fetchRemoteRecoveryPoints({ workspaceId });
     expect(errRes).toEqual({ ok: false, reason: "error" });
   });
+
+  it("automatically rotates, re-registers, adopts a fresh device identity, and reassigns queued uploads on device_revoked", async () => {
+    const workspaceId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    const oldDeviceId = "11111111-1111-4111-8111-11111111111a";
+    const newDeviceId = "22222222-2222-4222-8222-22222222222b";
+    const oldSessionId = "cccccccc-cccc-4ccc-8ccc-ccccccccccc1";
+    const newSessionId = "cccccccc-cccc-4ccc-8ccc-ccccccccccc2";
+    const uploadedToSessions: string[] = [];
+
+    let bootstrapCalls = 0;
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/me")) {
+        return new Response(
+          JSON.stringify({ id: "11111111-1111-4111-8111-111111111111", authenticated: true }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/api/v1/sync/bootstrap")) {
+        bootstrapCalls += 1;
+        const activeId = bootstrapCalls === 1 ? oldDeviceId : newDeviceId;
+        const activeSession = bootstrapCalls === 1 ? oldSessionId : newSessionId;
+        return new Response(
+          JSON.stringify({
+            data: {
+              device: { id: activeId, deviceLabel: "Workstation" },
+              workspaceId,
+              sessionId: activeSession,
+            },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith(`/api/v1/sessions/${oldSessionId}/snapshots`)) {
+        uploadedToSessions.push(oldSessionId);
+        return new Response(
+          JSON.stringify({ error: { code: "DEVICE_REVOKED", message: "Revoked" } }),
+          { status: 403 },
+        );
+      }
+      if (url.endsWith(`/api/v1/sessions/${newSessionId}/snapshots`)) {
+        uploadedToSessions.push(newSessionId);
+        return new Response(
+          JSON.stringify({ data: { id: "cloud-snap-rotated", syncStatus: "synced" } }),
+          { status: 201 },
+        );
+      }
+      return new Response("{}", { status: 404 });
+    };
+
+    const idb = createMockIndexedDbFactory();
+    const storage = createMemoryStorage();
+    const localStore = createLocalPersistenceStore({ indexedDbFactory: idb.factory });
+    await localStore.initialize();
+
+    const authManager = createExtensionAuthManager({ storage, localStore, fetchFn: mockFetch });
+    await authManager.connectWithToken({
+      apiBaseUrl: "https://relay-backend-onmf.onrender.com",
+      accessToken: "prod-token",
+    });
+
+    let deviceManagerRef: ReturnType<typeof createDeviceContinuityManager>;
+    const coordinator = createPreservationCoordinator({
+      browserApi: {
+        tabs: { async query() { return []; } },
+        windows: {
+          async getAll() {
+            return [
+              {
+                id: 1,
+                focused: true,
+                type: "normal",
+                state: "normal",
+                tabs: [
+                  {
+                    id: 10,
+                    windowId: 1,
+                    index: 0,
+                    url: "https://relay-zh6r.vercel.app/",
+                    title: "RELAY Dashboard",
+                    active: true,
+                    pinned: false,
+                    status: "complete",
+                    discarded: false,
+                  },
+                ],
+              } as chrome.windows.Window,
+            ];
+          },
+        },
+      },
+      storage,
+      localStore,
+      fetchFn: mockFetch,
+      getAccessToken: () => authManager.getValidAccessToken(),
+      getApiBaseUrl: () => authManager.getApiBaseUrl(),
+      onDeviceRevoked: async () => {
+        await deviceManagerRef.markCurrentIdentityRevoked();
+      },
+      onRecoverRevokedDevice: async () => {
+        const res = await deviceManagerRef.ensureActiveIdentity({ recoverRevoked: true });
+        return res.ok && res.sessionId
+          ? { sessionId: res.sessionId, apiBaseUrl: "https://relay-backend-onmf.onrender.com" }
+          : null;
+      },
+    });
+    const syncEngine = createCloudSyncEngine({ localStore, coordinator, authManager, fetchFn: mockFetch });
+    deviceManagerRef = createDeviceContinuityManager({
+      storage,
+      localStore,
+      authManager,
+      coordinator,
+      syncEngine,
+      fetchFn: mockFetch,
+    });
+
+    const initialBoot = await deviceManagerRef.ensureActiveIdentity({ recoverRevoked: true });
+    expect(initialBoot.ok).toBe(true);
+    expect(initialBoot.deviceId).toBe(oldDeviceId);
+    expect(initialBoot.sessionId).toBe(oldSessionId);
+
+    // Capturing hits 403 DEVICE_REVOKED on oldSessionId -> auto-rotates -> registers newDeviceId -> uploads to newSessionId.
+    const capRes = await coordinator.triggerManualCapture();
+    expect(capRes.status).toBe("cloud_preserved");
+    expect(capRes.cloudOutcome).toBe("preserved");
+    expect(capRes.snapshotId).toBe("cloud-snap-rotated");
+    expect(uploadedToSessions).toEqual([oldSessionId, newSessionId]);
+
+    const updatedIdentity = await deviceManagerRef.getOrCreateIdentity();
+    expect(updatedIdentity.status).toBe("active");
+    expect(updatedIdentity.registeredDeviceId).toBe(newDeviceId);
+    expect(updatedIdentity.sessionId).toBe(newSessionId);
+  });
 });

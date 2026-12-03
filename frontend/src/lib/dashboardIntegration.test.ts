@@ -11,6 +11,7 @@ import {
   isValidChromeExtensionId,
   loadLocalTabHistoryPreferences,
   normalizeExtensionIdInput,
+  notifyExtensionRemoteUpdate,
   probeRelayExtension,
   reconcileCaptureActivitiesWithSnapshots,
   resolveDashboardNetworkStatusLabel,
@@ -2005,5 +2006,29 @@ describe("Stage 29: Real Dashboard Integration (Auth, API, Extension Bridge, Tim
         env.NODE_ENV = origNodeEnv;
       }
     }
+  });
+
+  it("sends relay:notify-remote-update cleanly to authorized extension IDs and fails safe when unavailable", async () => {
+    const sentPayloads: Array<{ extId: string; payload: unknown }> = [];
+    const okResult = await notifyExtensionRemoteUpdate(PRODUCTION_EXTENSION_ID, {
+      runtimeSource: {
+        runtime: {
+          sendMessage: (extId, payload, cb) => {
+            sentPayloads.push({ extId, payload });
+            cb({ protocolVersion: 1, ok: true, type: "relay:notify-remote-update", data: { scheduled: true } });
+          },
+        },
+      },
+    });
+    assert.equal(okResult, true);
+    assert.deepEqual(sentPayloads, [
+      {
+        extId: PRODUCTION_EXTENSION_ID,
+        payload: { protocolVersion: 1, type: "relay:notify-remote-update" },
+      },
+    ]);
+
+    const invalidIdResult = await notifyExtensionRemoteUpdate("not-valid-id");
+    assert.equal(invalidIdResult, false);
   });
 });

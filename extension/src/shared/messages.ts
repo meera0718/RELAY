@@ -32,6 +32,7 @@ const ALLOWED_INTERNAL_TYPES = new Set<string>([
   "relay:auth-connect",
   "relay:auth-disconnect",
   "relay:sync-now",
+  "relay:notify-remote-update",
   "relay:device-list",
   "relay:device-rename",
   "relay:device-revoke",
@@ -47,6 +48,7 @@ const ALLOWED_EXTERNAL_TYPES = new Set<string>([
   "relay:ping",
   "relay:get-status",
   "relay:get-tab-history",
+  "relay:notify-remote-update",
 ]);
 
 const ALLOWED_RESTORE_MODES = new Set<string>([
@@ -186,6 +188,7 @@ export function validateIncomingMessage(
     "relay:retry-outbox": ["protocolVersion", "type"],
     "relay:auth-disconnect": ["protocolVersion", "type"],
     "relay:sync-now": ["protocolVersion", "type"],
+    "relay:notify-remote-update": ["protocolVersion", "type"],
     "relay:device-list": ["protocolVersion", "type"],
     "relay:update-settings": ["protocolVersion", "type", "settings"],
     "relay:update-cloud-target": ["protocolVersion", "type", "cloudTarget"],
@@ -607,6 +610,7 @@ export function validateIncomingMessage(
         | "relay:retry-outbox"
         | "relay:auth-disconnect"
         | "relay:sync-now"
+        | "relay:notify-remote-update"
         | "relay:device-list"
         | "relay:clear-tab-history",
     },

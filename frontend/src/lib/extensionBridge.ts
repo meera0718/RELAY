@@ -95,6 +95,7 @@ export interface ExtensionRuntimeTelemetry {
     retryScheduledCount: number;
     authPausedCount: number;
     deadLetterCount: number;
+    unrecoverableCount?: number;
     completedCount?: number;
     lastErrorMessage?: string | null;
     lastErrorCategory?: string | null;
@@ -106,6 +107,13 @@ export interface ExtensionRuntimeTelemetry {
   };
   remoteSnapshotCount?: number;
   lastSyncError?: string | null;
+  auth?: {
+    authenticated: boolean;
+    userId: string | null;
+    email: string | null;
+    apiBaseUrl: string;
+    needsReauth: boolean;
+  };
   lastInterruptionClassification: string | null;
 }
 
@@ -222,7 +230,11 @@ export function computeAuthoritativeOutboxCounts(
     outbox.pendingCount +
     outbox.retryScheduledCount +
     (outbox.inFlightCount ?? 0);
-  const pausedOrFailedCount = outbox.authPausedCount + outbox.deadLetterCount;
+  const actionableDeadLetter = Math.max(
+    0,
+    outbox.deadLetterCount - (outbox.unrecoverableCount ?? 0),
+  );
+  const pausedOrFailedCount = outbox.authPausedCount + actionableDeadLetter;
   return {
     activePendingCount,
     pausedOrFailedCount,
@@ -786,6 +798,38 @@ function sendExternalExtensionMessage(
       });
     }
   });
+}
+
+export async function notifyExtensionRemoteUpdate(
+  extensionId: string,
+  options?: {
+    timeoutMs?: number;
+    runtimeSource?: ChromeExternalRuntimeLike;
+    isOnline?: boolean;
+  },
+): Promise<boolean> {
+  const trimmedId = extensionId.trim();
+  const idCheck = validateChromeExtensionId(trimmedId);
+  if (!idCheck.valid) {
+    return false;
+  }
+  const res = await sendExternalExtensionMessage(
+    idCheck.normalizedId,
+    {
+      protocolVersion: 1,
+      type: "relay:notify-remote-update",
+    },
+    {
+      timeoutMs: options?.timeoutMs ?? 2000,
+      runtimeSource: options?.runtimeSource,
+      isOnline: resolveOnlineFlag(options?.isOnline),
+    },
+  );
+  if (!res.ok) {
+    return false;
+  }
+  const body = res.response as { ok?: unknown } | null;
+  return Boolean(body && body.ok === true);
 }
 
 export async function fetchExtensionTabHistory(

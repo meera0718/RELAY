@@ -628,6 +628,16 @@ export async function registerSnapshotRoutes(
               .eq("id", session.id)
               .eq("user_id", authUser.id);
 
+            await client
+              .from("devices")
+              .update({
+                sync_status: "synced",
+                last_seen_at: nowIso,
+                last_sync_at: nowIso,
+              })
+              .eq("id", session.device_id)
+              .eq("user_id", authUser.id);
+
             const activityRepo = createSyncActivityRepository(client);
             await activityRepo.createSyncActivity({
               workspaceId: session.workspace_id,

@@ -184,6 +184,10 @@ export interface LocalPersistenceStore {
     queueId?: string,
     nowIso?: string,
   ): Promise<number>;
+  reassignOutboxSession(
+    newSessionId: string,
+    nowIso?: string,
+  ): Promise<number>;
   resumeInterruptedQueueOnStartup(nowIso?: string): Promise<number>;
 
   enforceRetention(policyOverride?: Partial<RetentionPolicy>): Promise<{
@@ -1055,6 +1059,45 @@ export function createLocalPersistenceStore(options?: {
           }
         }
         return resetCount;
+      });
+    },
+
+    async reassignOutboxSession(
+      newSessionId: string,
+      nowIso = new Date().toISOString(),
+    ) {
+      return conn.withTransaction([STORE_OUTBOX], "readwrite", async (tx) => {
+        const store = tx.objectStore(STORE_OUTBOX);
+        const all = (await idbRequestToPromise(
+          store.getAll(),
+        )) as OutboxQueueItem[];
+        let updatedCount = 0;
+
+        for (const item of all) {
+          if (item.status === "completed") {
+            continue;
+          }
+          const wasDeviceRevoked = item.lastErrorCategory === "device_revoked";
+          if (item.sessionId !== newSessionId || wasDeviceRevoked) {
+            await idbRequestToPromise(
+              store.put({
+                ...item,
+                sessionId: newSessionId,
+                ...(wasDeviceRevoked
+                  ? {
+                      status: "pending" as const,
+                      retryCount: 0,
+                      nextRetryAt: nowIso,
+                      lastErrorCategory: null,
+                      lastErrorMessage: null,
+                    }
+                  : {}),
+              }),
+            );
+            updatedCount += 1;
+          }
+        }
+        return updatedCount;
       });
     },
 

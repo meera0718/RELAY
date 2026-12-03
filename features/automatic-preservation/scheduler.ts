@@ -66,6 +66,10 @@ export interface PreservationCoordinatorDeps {
     reason: string;
   }) => Promise<void>;
   onDeviceRevoked?: () => Promise<void>;
+  onRecoverRevokedDevice?: () => Promise<{
+    sessionId: string;
+    apiBaseUrl?: string;
+  } | null>;
   isOnline?: () => boolean;
   nowMs?: () => number;
   setTimeoutFn?: typeof setTimeout;
@@ -580,6 +584,30 @@ export function createPreservationCoordinator(
         }
       }
 
+      if (!submission.ok && submission.outcome === "device_revoked") {
+        await deps.onDeviceRevoked?.();
+        const recovered = deps.onRecoverRevokedDevice
+          ? await deps.onRecoverRevokedDevice().catch(() => null)
+          : null;
+        if (recovered?.sessionId) {
+          const recoveredApiBaseUrl = (
+            recovered.apiBaseUrl?.trim() || targetApiBaseUrl
+          ).replace(/\/+$/, "");
+          const retryToken = deps.getAccessToken
+            ? await deps.getAccessToken().catch(() => accessToken)
+            : accessToken;
+          if (retryToken && retryToken.trim()) {
+            submission = await submitSnapshotPayload({
+              apiBaseUrl: recoveredApiBaseUrl,
+              sessionId: recovered.sessionId,
+              idempotencyKey: item.idempotencyKey,
+              payloadJson,
+              accessToken: retryToken.trim(),
+            });
+          }
+        }
+      }
+
       if (submission.ok) {
         await deps.localStore.recordOutboxAttemptResult({
           queueId: item.queueId,
@@ -989,7 +1017,7 @@ export function createPreservationCoordinator(
       };
     }
 
-    const sessionId = state.cloudTarget.sessionId;
+    let effectiveSessionId = state.cloudTarget.sessionId;
     const activeCaptureApiUrl = deps.getApiBaseUrl
       ? (await deps.getApiBaseUrl().catch(() => null))?.trim()
       : undefined;
@@ -1005,7 +1033,7 @@ export function createPreservationCoordinator(
         const queued = await deps.localStore.enqueueUpload({
           snapshotId: localSnapshotId,
           idempotencyKey: artifact.idempotencyKey,
-          sessionId,
+          sessionId: effectiveSessionId,
           apiBaseUrl,
           nowIso,
         });
@@ -1100,7 +1128,7 @@ export function createPreservationCoordinator(
 
     let uploadRes = await submitSnapshotPayload({
       apiBaseUrl,
-      sessionId,
+      sessionId: effectiveSessionId,
       idempotencyKey: artifact.idempotencyKey,
       payloadJson: artifact.backendPayloadJson,
       accessToken: accessToken.trim(),
@@ -1111,7 +1139,7 @@ export function createPreservationCoordinator(
       if (refreshedToken && refreshedToken.trim()) {
         uploadRes = await submitSnapshotPayload({
           apiBaseUrl,
-          sessionId,
+          sessionId: effectiveSessionId,
           idempotencyKey: artifact.idempotencyKey,
           payloadJson: artifact.backendPayloadJson,
           accessToken: refreshedToken.trim(),
@@ -1121,10 +1149,31 @@ export function createPreservationCoordinator(
 
     if (!uploadRes.ok && uploadRes.outcome === "device_revoked") {
       await deps.onDeviceRevoked?.();
+      const recovered = deps.onRecoverRevokedDevice
+        ? await deps.onRecoverRevokedDevice().catch(() => null)
+        : null;
+      if (recovered?.sessionId) {
+        effectiveSessionId = recovered.sessionId;
+        const recoveredApiUrl = (
+          recovered.apiBaseUrl?.trim() || apiBaseUrl
+        ).replace(/\/+$/, "");
+        const retryToken = deps.getAccessToken
+          ? await deps.getAccessToken().catch(() => accessToken)
+          : accessToken;
+        if (retryToken && retryToken.trim()) {
+          uploadRes = await submitSnapshotPayload({
+            apiBaseUrl: recoveredApiUrl,
+            sessionId: recovered.sessionId,
+            idempotencyKey: artifact.idempotencyKey,
+            payloadJson: artifact.backendPayloadJson,
+            accessToken: retryToken.trim(),
+          });
+        }
+      }
     } else if (!uploadRes.ok && uploadRes.outcome === "conflict" && localSnapshotId !== null) {
       await deps.onUploadConflict?.({
         localSnapshotId,
-        sessionId,
+        sessionId: effectiveSessionId,
         idempotencyKey: artifact.idempotencyKey,
         reason: uploadRes.message,
       });

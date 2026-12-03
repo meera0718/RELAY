@@ -145,6 +145,22 @@ export function createServiceWorkerHandlers(deps: ServiceWorkerDependencies) {
         await deviceManager.markCurrentIdentityRevoked();
       }
     },
+    onRecoverRevokedDevice: async () => {
+      if (!deviceManager) {
+        return null;
+      }
+      const recovered = await deviceManager
+        .ensureActiveIdentity({ recoverRevoked: true })
+        .catch(() => null);
+      if (!recovered?.ok || !recovered.sessionId) {
+        return null;
+      }
+      const authStatus = await authManager.getStatus().catch(() => null);
+      return {
+        sessionId: recovered.sessionId,
+        ...(authStatus?.apiBaseUrl ? { apiBaseUrl: authStatus.apiBaseUrl } : {}),
+      };
+    },
     onUploadConflict: async (info) => {
       try {
         const identity = deviceManager ? await deviceManager.getOrCreateIdentity() : null;
@@ -197,6 +213,7 @@ export function createServiceWorkerHandlers(deps: ServiceWorkerDependencies) {
     onDeviceRevoked: async () => {
       if (deviceManager) {
         await deviceManager.markCurrentIdentityRevoked();
+        void deviceManager.ensureActiveIdentity({ recoverRevoked: true }).catch(() => {});
       }
     },
     onConflictsDetected: async ({ reconciliation, importedSnapshots }) => {
@@ -400,8 +417,8 @@ export function createServiceWorkerHandlers(deps: ServiceWorkerDependencies) {
         const existing = await deps.alarms.get(RELAY_CLOUD_SYNC_ALARM_NAME);
         if (!existing) {
           await deps.alarms.create(RELAY_CLOUD_SYNC_ALARM_NAME, {
-            delayInMinutes: 5,
-            periodInMinutes: 5,
+            delayInMinutes: 1,
+            periodInMinutes: 1,
           });
         }
         if (pres.settings.deviceMonitoringEnabled) {
@@ -429,6 +446,13 @@ export function createServiceWorkerHandlers(deps: ServiceWorkerDependencies) {
     startupMarker?: string,
   ): Promise<void> {
     await coordinator.initialize();
+    const initAuth = await authManager.getStatus().catch(() => null);
+    if (initAuth?.authenticated && !initAuth.needsReauth && checkIsOnline()) {
+      void deviceManager
+        .ensureActiveIdentity({ recoverRevoked: true })
+        .then(() => reconcileCloudSyncAlarm())
+        .catch(() => {});
+    }
     await reconcileCloudSyncAlarm();
     try {
       const pres = await coordinator.getState();
@@ -486,7 +510,27 @@ export function createServiceWorkerHandlers(deps: ServiceWorkerDependencies) {
     };
 
     const auth = await authManager.getStatus();
-    const deviceIdentity = await deviceManager.getOrCreateIdentity().catch(() => null);
+    let deviceIdentity = await deviceManager.getOrCreateIdentity().catch(() => null);
+    if (
+      auth.authenticated &&
+      !auth.needsReauth &&
+      checkIsOnline() &&
+      (!deviceIdentity ||
+        deviceIdentity.status !== "active" ||
+        !deviceIdentity.sessionId ||
+        !deviceIdentity.registeredDeviceId)
+    ) {
+      if (includeDetailedSnapshots) {
+        const ensured = await deviceManager
+          .ensureActiveIdentity({ recoverRevoked: true })
+          .catch(() => null);
+        if (ensured?.identity) {
+          deviceIdentity = ensured.identity;
+        }
+      } else {
+        void deviceManager.ensureActiveIdentity({ recoverRevoked: true }).catch(() => {});
+      }
+    }
     if (!auth.authenticated || !auth.userId) {
       cachedRemoteSnapshots = [];
       cachedRemoteOwnerUserId = null;
@@ -694,8 +738,16 @@ export function createServiceWorkerHandlers(deps: ServiceWorkerDependencies) {
       }
 
       if (msg.type === "relay:retry-outbox") {
-        const res = await coordinator.retryOutboxQueue();
         const onlineNow = checkIsOnline();
+        if (onlineNow) {
+          const authPreRetry = await authManager.getStatus().catch(() => null);
+          if (authPreRetry?.authenticated && !authPreRetry.needsReauth) {
+            await deviceManager
+              .ensureActiveIdentity({ recoverRevoked: true })
+              .catch(() => null);
+          }
+        }
+        const res = await coordinator.retryOutboxQueue();
         if (onlineNow) {
           const authBeforeSync = await authManager.getStatus().catch(() => null);
           const updatedIdentity = await deviceManager.getOrCreateIdentity().catch(() => null);
@@ -870,7 +922,8 @@ export function createServiceWorkerHandlers(deps: ServiceWorkerDependencies) {
         if (!res.ok) {
           return createErrorResponse("AUTH_FAILED", res.message);
         }
-        const boot = await deviceManager.bootstrapAndRegister({
+        const boot = await deviceManager.ensureActiveIdentity({
+          recoverRevoked: true,
           deviceLabel: msg.credentials.deviceLabel,
         });
         await reconcileCloudSyncAlarm();
@@ -913,11 +966,8 @@ export function createServiceWorkerHandlers(deps: ServiceWorkerDependencies) {
       }
 
       if (msg.type === "relay:sync-now") {
-        const identity = await deviceManager.getOrCreateIdentity();
-        if (identity.status === "unregistered") {
-          await deviceManager.bootstrapAndRegister();
-        }
-        const updatedIdentity = await deviceManager.getOrCreateIdentity();
+        const ensured = await deviceManager.ensureActiveIdentity({ recoverRevoked: true });
+        const updatedIdentity = ensured.identity;
         const report = await syncEngine.runFullSync({
           currentDeviceId: updatedIdentity.registeredDeviceId,
           workspaceId: updatedIdentity.workspaceId ?? undefined,
@@ -932,6 +982,35 @@ export function createServiceWorkerHandlers(deps: ServiceWorkerDependencies) {
           ok: true,
           type: "relay:sync-now",
           data: { report },
+        };
+      }
+
+      if (msg.type === "relay:notify-remote-update") {
+        void (async () => {
+          const authNow = await authManager.getStatus().catch(() => null);
+          if (!authNow?.authenticated || authNow.needsReauth || !checkIsOnline()) {
+            return;
+          }
+          const ensured = await deviceManager
+            .ensureActiveIdentity({ recoverRevoked: true })
+            .catch(() => null);
+          const syncReport = await syncEngine
+            .runFullSync({
+              currentDeviceId: ensured?.deviceId ?? null,
+              workspaceId: ensured?.workspaceId ?? undefined,
+            })
+            .catch(() => null);
+          if (syncReport?.ok) {
+            await coordinator.markCloudSyncHealthy(syncReport.syncedAt).catch(() => {});
+          }
+          cachedRemoteSnapshots = await refreshRemoteSnapshotsCache();
+          await deviceManager.listDevices().catch(() => {});
+        })();
+        return {
+          protocolVersion: PROTOCOL_VERSION,
+          ok: true,
+          type: "relay:notify-remote-update",
+          data: { scheduled: true },
         };
       }
 
@@ -1073,12 +1152,19 @@ export function createServiceWorkerHandlers(deps: ServiceWorkerDependencies) {
       }
 
       // Manual browser capture ("relay:capture-browser-state" or "relay:capture-metadata")
+      const captureAuth = await authManager.getStatus().catch(() => null);
+      if (captureAuth?.authenticated && !captureAuth.needsReauth && checkIsOnline()) {
+        await deviceManager.ensureActiveIdentity({ recoverRevoked: true }).catch(() => null);
+      }
       const result = await coordinator.triggerManualCapture();
       if (!result.capture) {
         return createErrorResponse("CAPTURE_FAILED", result.message);
       }
 
       if (result.status === "cloud_preserved") {
+        await deviceManager
+          .sendHeartbeat({ minIntervalMs: 0, syncStatus: "synced" })
+          .catch(() => {});
         await refreshRemoteSnapshotsCache();
       }
 
@@ -1115,12 +1201,24 @@ export function createServiceWorkerHandlers(deps: ServiceWorkerDependencies) {
     if (alarmName === RELAY_HEARTBEAT_ALARM_NAME) {
       const pres = await coordinator.getState();
       if (pres.settings.deviceMonitoringEnabled) {
-        await deviceManager.sendHeartbeat();
+        const hb = await deviceManager.sendHeartbeat();
+        if (!hb.ok && hb.status === "revoked") {
+          await deviceManager
+            .ensureActiveIdentity({ recoverRevoked: true })
+            .catch(() => null);
+        }
       }
       return;
     }
     if (alarmName === RELAY_CLOUD_SYNC_ALARM_NAME) {
-      const identity = await deviceManager.getOrCreateIdentity();
+      const alarmAuth = await authManager.getStatus().catch(() => null);
+      const ensured =
+        alarmAuth?.authenticated && !alarmAuth.needsReauth && checkIsOnline()
+          ? await deviceManager
+              .ensureActiveIdentity({ recoverRevoked: true })
+              .catch(() => null)
+          : null;
+      const identity = ensured?.identity ?? (await deviceManager.getOrCreateIdentity());
       if (identity.status === "active") {
         const syncReport = await syncEngine.runFullSync({
           currentDeviceId: identity.registeredDeviceId,
@@ -1147,6 +1245,12 @@ export function createServiceWorkerHandlers(deps: ServiceWorkerDependencies) {
   }
 
   async function handleOnlineReconnect(): Promise<void> {
+    const authOnReconnect = await authManager.getStatus().catch(() => null);
+    if (authOnReconnect?.authenticated && !authOnReconnect.needsReauth) {
+      await deviceManager
+        .ensureActiveIdentity({ recoverRevoked: true })
+        .catch(() => null);
+    }
     await coordinator.retryOutboxQueue();
     const identity = await deviceManager.getOrCreateIdentity();
     if (identity.status === "active") {

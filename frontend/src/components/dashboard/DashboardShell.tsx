@@ -22,6 +22,7 @@ import {
   DEFAULT_LOCAL_TAB_HISTORY_PREFERENCES,
   deriveDashboardUploadQueueCounts,
   loadLocalTabHistoryPreferences,
+  notifyExtensionRemoteUpdate,
   probeRelayExtension,
   reconcileCaptureActivitiesWithSnapshots,
   resolveDashboardNetworkStatusLabel,
@@ -751,6 +752,7 @@ export function DashboardShell({
   const initialUserLoadedRef = useRef<string | null>(null);
   const inFlightLiveRefreshRef = useRef<Promise<boolean> | null>(null);
   const inFlightBridgeProbeRef = useRef<Promise<ExtensionBridgeResult> | null>(null);
+  const lastExtSyncMarkerRef = useRef<string | null>(null);
   const livePreferencesRef = useRef<DashboardState["preferences"] | null>(livePreferences);
   const apiClientRef = useRef<ReturnType<typeof createRelayApiClient> | null>(null);
 
@@ -1006,6 +1008,30 @@ export function DashboardShell({
     livePreferences,
     refreshLiveWorkspaceData,
   ]);
+
+  useEffect(() => {
+    if (!extensionBridge?.connected) {
+      return;
+    }
+    const nextMarker = [
+      extensionBridge.telemetry.lastCaptureAt ?? "",
+      extensionBridge.telemetry.sync.lastSyncAt ?? "",
+      String(extensionBridge.telemetry.outbox.completedCount ?? 0),
+      String(extensionBridge.telemetry.storageUsage.snapshotCount),
+    ].join("|");
+    const prevMarker = lastExtSyncMarkerRef.current;
+    lastExtSyncMarkerRef.current = nextMarker;
+    if (
+      prevMarker !== null &&
+      prevMarker !== nextMarker &&
+      isLiveModeRef.current &&
+      liveActiveWorkspaceIdRef.current
+    ) {
+      void refreshLiveWorkspaceDataRef.current(liveActiveWorkspaceIdRef.current, {
+        background: true,
+      });
+    }
+  }, [extensionBridge]);
 
   useEffect(() => {
     const timerId = window.setTimeout(() => {
@@ -1497,6 +1523,11 @@ export function DashboardShell({
           setModalState(null);
           pushToast("success", "Cloud snapshot created", `"${snapshotName}" persisted to backend storage.`);
           await refreshLiveWorkspaceData(activeWorkspace.id);
+          if (extensionId) {
+            void notifyExtensionRemoteUpdate(extensionId).then(() =>
+              refreshExtensionBridge(extensionId),
+            );
+          }
         } catch (err) {
           pushToast(
             "error",
@@ -1537,6 +1568,8 @@ export function DashboardShell({
       isLiveMode,
       getApiClient,
       refreshLiveWorkspaceData,
+      extensionId,
+      refreshExtensionBridge,
       activeWorkspace.id,
       state.connectionStatus,
       scheduleTimeout,
@@ -1568,6 +1601,11 @@ export function DashboardShell({
       }
 
       if (resolution.mode === "live_extension_required") {
+        if (extensionId) {
+          void notifyExtensionRemoteUpdate(extensionId).then(() =>
+            refreshExtensionBridge(extensionId),
+          );
+        }
         setModalState(null);
         setTimeTravelNotice({
           tone: "info",
@@ -1599,7 +1637,14 @@ export function DashboardShell({
         pushToast("success", resolution.title, resolution.message);
       }, 300);
     },
-    [workspaceSnapshots, isLiveMode, scheduleTimeout, pushToast],
+    [
+      workspaceSnapshots,
+      isLiveMode,
+      extensionId,
+      refreshExtensionBridge,
+      scheduleTimeout,
+      pushToast,
+    ],
   );
 
   const executeRestoreSession = useCallback(
@@ -1725,6 +1770,9 @@ export function DashboardShell({
       if (isLiveMode) {
         setIsSyncing(true);
         try {
+          if (extensionId) {
+            await notifyExtensionRemoteUpdate(extensionId);
+          }
           await refreshLiveWorkspaceData(activeWorkspace.id);
           if (extensionId) {
             await refreshExtensionBridge(extensionId);
@@ -1789,6 +1837,9 @@ export function DashboardShell({
     if (isLiveMode) {
       setIsSyncing(true);
       try {
+        if (extensionId) {
+          await notifyExtensionRemoteUpdate(extensionId);
+        }
         await refreshLiveWorkspaceData(activeWorkspace.id);
         if (extensionId) {
           await refreshExtensionBridge(extensionId);
@@ -1937,6 +1988,11 @@ export function DashboardShell({
         });
         pushToast("success", "Conflict resolved", `Recorded "${strategy}" on backend conflict log.`);
         await refreshLiveWorkspaceData(activeWorkspace.id);
+        if (extensionId) {
+          void notifyExtensionRemoteUpdate(extensionId).then(() =>
+            refreshExtensionBridge(extensionId),
+          );
+        }
       } catch (err) {
         pushToast(
           "error",
@@ -1947,7 +2003,15 @@ export function DashboardShell({
         setResolvingConflictId(null);
       }
     },
-    [isLiveMode, getApiClient, pushToast, refreshLiveWorkspaceData, activeWorkspace.id],
+    [
+      isLiveMode,
+      getApiClient,
+      pushToast,
+      refreshLiveWorkspaceData,
+      extensionId,
+      refreshExtensionBridge,
+      activeWorkspace.id,
+    ],
   );
 
   const handleRenameDevice = useCallback(
@@ -1957,11 +2021,24 @@ export function DashboardShell({
         await getApiClient().renameDevice(deviceId, label);
         pushToast("success", "Device renamed", `Updated label to "${label}".`);
         await refreshLiveWorkspaceData(activeWorkspace.id);
+        if (extensionId) {
+          void notifyExtensionRemoteUpdate(extensionId).then(() =>
+            refreshExtensionBridge(extensionId),
+          );
+        }
       } catch (err) {
         pushToast("error", "Rename failed", err instanceof Error ? err.message : "Request failed.");
       }
     },
-    [isLiveMode, getApiClient, pushToast, refreshLiveWorkspaceData, activeWorkspace.id],
+    [
+      isLiveMode,
+      getApiClient,
+      pushToast,
+      refreshLiveWorkspaceData,
+      extensionId,
+      refreshExtensionBridge,
+      activeWorkspace.id,
+    ],
   );
 
   const handleRevokeDevice = useCallback(
@@ -1971,11 +2048,24 @@ export function DashboardShell({
         await getApiClient().revokeDevice(deviceId);
         pushToast("warning", "Device revoked", "Revoked device can no longer upload snapshots.");
         await refreshLiveWorkspaceData(activeWorkspace.id);
+        if (extensionId) {
+          void notifyExtensionRemoteUpdate(extensionId).then(() =>
+            refreshExtensionBridge(extensionId),
+          );
+        }
       } catch (err) {
         pushToast("error", "Revocation failed", err instanceof Error ? err.message : "Request failed.");
       }
     },
-    [isLiveMode, getApiClient, pushToast, refreshLiveWorkspaceData, activeWorkspace.id],
+    [
+      isLiveMode,
+      getApiClient,
+      pushToast,
+      refreshLiveWorkspaceData,
+      extensionId,
+      refreshExtensionBridge,
+      activeWorkspace.id,
+    ],
   );
 
   const handleSaveExtensionId = useCallback(

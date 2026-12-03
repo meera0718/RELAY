@@ -55,6 +55,7 @@ export type RelayMessageType =
   | "relay:auth-connect"
   | "relay:auth-disconnect"
   | "relay:sync-now"
+  | "relay:notify-remote-update"
   | "relay:device-list"
   | "relay:device-rename"
   | "relay:device-revoke"
@@ -151,6 +152,11 @@ export interface RelaySyncNowRequest {
   type: "relay:sync-now";
 }
 
+export interface RelayNotifyRemoteUpdateRequest {
+  protocolVersion: typeof PROTOCOL_VERSION;
+  type: "relay:notify-remote-update";
+}
+
 export interface RelayDeviceListRequest {
   protocolVersion: typeof PROTOCOL_VERSION;
   type: "relay:device-list";
@@ -218,6 +224,7 @@ export type RelayMessageRequest =
   | RelayAuthConnectRequest
   | RelayAuthDisconnectRequest
   | RelaySyncNowRequest
+  | RelayNotifyRemoteUpdateRequest
   | RelayDeviceListRequest
   | RelayDeviceRenameRequest
   | RelayDeviceRevokeRequest
@@ -387,6 +394,15 @@ export interface RelaySyncNowResponse {
   };
 }
 
+export interface RelayNotifyRemoteUpdateResponse {
+  protocolVersion: typeof PROTOCOL_VERSION;
+  ok: true;
+  type: "relay:notify-remote-update";
+  data: {
+    scheduled: true;
+  };
+}
+
 export interface RelayDeviceActionResponse {
   protocolVersion: typeof PROTOCOL_VERSION;
   ok: true;
@@ -438,6 +454,7 @@ export type RelayMessageResponse =
   | RelayExecuteRestoreResponse
   | RelayAuthConnectResponse
   | RelaySyncNowResponse
+  | RelayNotifyRemoteUpdateResponse
   | RelayDeviceActionResponse
   | RelayConflictResolveResponse
   | RelayGetTabHistoryResponse

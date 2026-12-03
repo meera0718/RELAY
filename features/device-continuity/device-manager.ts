@@ -181,161 +181,239 @@ export function createDeviceContinuityManager(deps: {
     return fresh;
   }
 
+  let activeEnsureIdentity: Promise<BootstrapCloudResult> | null = null;
+
+  async function runBootstrapAndRegister(options?: {
+    deviceLabel?: string;
+    workspaceId?: string;
+    sessionName?: string;
+  }): Promise<BootstrapCloudResult> {
+    let identity = await getOrCreateIdentity();
+    if (options?.deviceLabel?.trim()) {
+      identity = {
+        ...identity,
+        deviceLabel: options.deviceLabel.trim().slice(0, 120),
+      };
+      await saveIdentity(identity);
+    }
+
+    if (!checkOnline()) {
+      return {
+        ok: false,
+        status: "offline",
+        message: "Offline; device registration queued until connectivity returns",
+        deviceId: identity.registeredDeviceId,
+        workspaceId: identity.workspaceId,
+        sessionId: identity.sessionId,
+        identity,
+      };
+    }
+
+    const token = await deps.authManager.getValidAccessToken();
+    if (!token) {
+      return {
+        ok: false,
+        status: "auth_required",
+        message: "Authentication required before registering device",
+        deviceId: identity.registeredDeviceId,
+        workspaceId: identity.workspaceId,
+        sessionId: identity.sessionId,
+        identity,
+      };
+    }
+
+    if (identity.status === "revoked") {
+      return {
+        ok: false,
+        status: "revoked",
+        message: "This installation has been revoked; reset device identity to re-link",
+        deviceId: identity.registeredDeviceId,
+        workspaceId: identity.workspaceId,
+        sessionId: identity.sessionId,
+        identity,
+      };
+    }
+
+    const res = await authorizedRequest("/api/v1/sync/bootstrap", {
+      method: "POST",
+      body: JSON.stringify({
+        fingerprintHash: identity.fingerprintHash,
+        deviceLabel: identity.deviceLabel,
+        browserLabel: identity.browserLabel,
+        platform: identity.platform,
+        extensionVersion: defaultExtensionVersion,
+        ...(options?.workspaceId ? { workspaceId: options.workspaceId } : {}),
+        ...(options?.sessionName ? { sessionName: options.sessionName } : {}),
+      }),
+    });
+
+    if (res.status === 401) {
+      return {
+        ok: false,
+        status: "auth_required",
+        message: "Session expired; sign in again to register device",
+        deviceId: identity.registeredDeviceId,
+        workspaceId: identity.workspaceId,
+        sessionId: identity.sessionId,
+        identity,
+      };
+    }
+
+    if (res.status === 403) {
+      const revokedIdentity = await markCurrentIdentityRevoked();
+      return {
+        ok: false,
+        status: "revoked",
+        message: "Backend reported this device is revoked",
+        deviceId: revokedIdentity.registeredDeviceId,
+        workspaceId: revokedIdentity.workspaceId,
+        sessionId: revokedIdentity.sessionId,
+        identity: revokedIdentity,
+      };
+    }
+
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: "error",
+        message: `Device registration failed (${res.status})`,
+        deviceId: identity.registeredDeviceId,
+        workspaceId: identity.workspaceId,
+        sessionId: identity.sessionId,
+        identity,
+      };
+    }
+
+    const body = (await res.json()) as {
+      data?: {
+        device?: { id?: string; deviceLabel?: string };
+        workspaceId?: string;
+        sessionId?: string;
+      };
+    };
+
+    const registeredDeviceId = body.data?.device?.id ?? null;
+    const workspaceId = body.data?.workspaceId ?? null;
+    const sessionId = body.data?.sessionId ?? null;
+    if (!registeredDeviceId || !workspaceId || !sessionId) {
+      return {
+        ok: false,
+        status: "error",
+        message: "Bootstrap response missed workspace, session, or device ID",
+        deviceId: identity.registeredDeviceId,
+        workspaceId: identity.workspaceId,
+        sessionId: identity.sessionId,
+        identity,
+      };
+    }
+
+    const apiBaseUrl = await deps.authManager.getApiBaseUrl();
+    const updatedIdentity: LocalDeviceIdentity = {
+      ...identity,
+      deviceLabel: body.data?.device?.deviceLabel ?? identity.deviceLabel,
+      registeredDeviceId,
+      workspaceId,
+      sessionId,
+      status: "active",
+      lastRegisteredAt: new Date(getNowMs()).toISOString(),
+    };
+    await saveIdentity(updatedIdentity);
+    await deps.coordinator.updateCloudTarget({
+      enabled: true,
+      apiBaseUrl,
+      sessionId,
+    });
+
+    return {
+      ok: true,
+      status: "active",
+      message: "Device registered and linked for cloud continuity",
+      deviceId: registeredDeviceId,
+      workspaceId,
+      sessionId,
+      identity: updatedIdentity,
+    };
+  }
+
   return {
     getOrCreateIdentity,
     markCurrentIdentityRevoked,
     rotateRevokedIdentity,
+    bootstrapAndRegister: runBootstrapAndRegister,
 
-    async bootstrapAndRegister(options?: {
+    async ensureActiveIdentity(options?: {
+      recoverRevoked?: boolean;
       deviceLabel?: string;
       workspaceId?: string;
       sessionName?: string;
     }): Promise<BootstrapCloudResult> {
-      let identity = await getOrCreateIdentity();
-      if (options?.deviceLabel?.trim()) {
-        identity = {
-          ...identity,
-          deviceLabel: options.deviceLabel.trim().slice(0, 120),
-        };
-        await saveIdentity(identity);
+      if (activeEnsureIdentity !== null) {
+        return activeEnsureIdentity;
       }
+      const task = (async (): Promise<BootstrapCloudResult> => {
+        const current = await getOrCreateIdentity();
+        if (
+          current.status === "active" &&
+          current.registeredDeviceId &&
+          current.workspaceId &&
+          current.sessionId
+        ) {
+          const authStatus = await deps.authManager.getStatus().catch(() => null);
+          if (authStatus?.authenticated) {
+            const currentTarget = await deps.coordinator.getState().catch(() => null);
+            if (
+              !currentTarget?.cloudTarget.enabled ||
+              currentTarget.cloudTarget.sessionId !== current.sessionId ||
+              currentTarget.cloudTarget.apiBaseUrl !== authStatus.apiBaseUrl
+            ) {
+              await deps.coordinator
+                .updateCloudTarget({
+                  enabled: true,
+                  apiBaseUrl: authStatus.apiBaseUrl,
+                  sessionId: current.sessionId,
+                })
+                .catch(() => {});
+            }
+          }
+          return {
+            ok: true,
+            status: "active",
+            message: "Device identity active and linked",
+            deviceId: current.registeredDeviceId,
+            workspaceId: current.workspaceId,
+            sessionId: current.sessionId,
+            identity: current,
+          };
+        }
 
-      if (!checkOnline()) {
-        return {
-          ok: false,
-          status: "offline",
-          message: "Offline; device registration queued until connectivity returns",
-          deviceId: identity.registeredDeviceId,
-          workspaceId: identity.workspaceId,
-          sessionId: identity.sessionId,
-          identity,
-        };
+        const shouldRecoverRevoked = options?.recoverRevoked !== false;
+        if (current.status === "revoked" && shouldRecoverRevoked) {
+          await rotateRevokedIdentity(options?.deviceLabel);
+        }
+
+        let boot = await runBootstrapAndRegister(options);
+        if (!boot.ok && boot.status === "revoked" && shouldRecoverRevoked) {
+          await rotateRevokedIdentity(options?.deviceLabel);
+          boot = await runBootstrapAndRegister(options);
+        }
+
+        if (boot.ok && boot.sessionId) {
+          await deps.localStore
+            .reassignOutboxSession(
+              boot.sessionId,
+              new Date(getNowMs()).toISOString(),
+            )
+            .catch(() => 0);
+        }
+        return boot;
+      })();
+
+      activeEnsureIdentity = task;
+      try {
+        return await task;
+      } finally {
+        activeEnsureIdentity = null;
       }
-
-      const token = await deps.authManager.getValidAccessToken();
-      if (!token) {
-        return {
-          ok: false,
-          status: "auth_required",
-          message: "Authentication required before registering device",
-          deviceId: identity.registeredDeviceId,
-          workspaceId: identity.workspaceId,
-          sessionId: identity.sessionId,
-          identity,
-        };
-      }
-
-      if (identity.status === "revoked") {
-        return {
-          ok: false,
-          status: "revoked",
-          message: "This installation has been revoked; reset device identity to re-link",
-          deviceId: identity.registeredDeviceId,
-          workspaceId: identity.workspaceId,
-          sessionId: identity.sessionId,
-          identity,
-        };
-      }
-
-      const res = await authorizedRequest("/api/v1/sync/bootstrap", {
-        method: "POST",
-        body: JSON.stringify({
-          fingerprintHash: identity.fingerprintHash,
-          deviceLabel: identity.deviceLabel,
-          browserLabel: identity.browserLabel,
-          platform: identity.platform,
-          extensionVersion: defaultExtensionVersion,
-          ...(options?.workspaceId ? { workspaceId: options.workspaceId } : {}),
-          ...(options?.sessionName ? { sessionName: options.sessionName } : {}),
-        }),
-      });
-
-      if (res.status === 401) {
-        return {
-          ok: false,
-          status: "auth_required",
-          message: "Session expired; sign in again to register device",
-          deviceId: identity.registeredDeviceId,
-          workspaceId: identity.workspaceId,
-          sessionId: identity.sessionId,
-          identity,
-        };
-      }
-
-      if (res.status === 403) {
-        const revokedIdentity = await markCurrentIdentityRevoked();
-        return {
-          ok: false,
-          status: "revoked",
-          message: "Backend reported this device is revoked",
-          deviceId: revokedIdentity.registeredDeviceId,
-          workspaceId: revokedIdentity.workspaceId,
-          sessionId: revokedIdentity.sessionId,
-          identity: revokedIdentity,
-        };
-      }
-
-      if (!res.ok) {
-        return {
-          ok: false,
-          status: "error",
-          message: `Device registration failed (${res.status})`,
-          deviceId: identity.registeredDeviceId,
-          workspaceId: identity.workspaceId,
-          sessionId: identity.sessionId,
-          identity,
-        };
-      }
-
-      const body = (await res.json()) as {
-        data?: {
-          device?: { id?: string; deviceLabel?: string };
-          workspaceId?: string;
-          sessionId?: string;
-        };
-      };
-
-      const registeredDeviceId = body.data?.device?.id ?? null;
-      const workspaceId = body.data?.workspaceId ?? null;
-      const sessionId = body.data?.sessionId ?? null;
-      if (!registeredDeviceId || !workspaceId || !sessionId) {
-        return {
-          ok: false,
-          status: "error",
-          message: "Bootstrap response missed workspace, session, or device ID",
-          deviceId: identity.registeredDeviceId,
-          workspaceId: identity.workspaceId,
-          sessionId: identity.sessionId,
-          identity,
-        };
-      }
-
-      const apiBaseUrl = await deps.authManager.getApiBaseUrl();
-      const updatedIdentity: LocalDeviceIdentity = {
-        ...identity,
-        deviceLabel: body.data?.device?.deviceLabel ?? identity.deviceLabel,
-        registeredDeviceId,
-        workspaceId,
-        sessionId,
-        status: "active",
-        lastRegisteredAt: new Date(getNowMs()).toISOString(),
-      };
-      await saveIdentity(updatedIdentity);
-      await deps.coordinator.updateCloudTarget({
-        enabled: true,
-        apiBaseUrl,
-        sessionId,
-      });
-
-      return {
-        ok: true,
-        status: "active",
-        message: "Device registered and linked for cloud continuity",
-        deviceId: registeredDeviceId,
-        workspaceId,
-        sessionId,
-        identity: updatedIdentity,
-      };
     },
 
     async listDevices(): Promise<{
