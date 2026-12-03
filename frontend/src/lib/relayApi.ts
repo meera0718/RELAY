@@ -101,6 +101,102 @@ export interface LiveSnapshotPayloadDto {
   }>;
 }
 
+export interface InspectedPreservedTab {
+  url: string;
+  title: string;
+  active: boolean;
+  pinned: boolean;
+  windowId?: string;
+  redacted: boolean;
+}
+
+export interface InspectedSnapshotPayloadState {
+  snapshotId: string;
+  loading: boolean;
+  error: string | null;
+  tabs: InspectedPreservedTab[];
+}
+
+const REDACTED_QUERY_KEYS = new Set([
+  "password",
+  "passwd",
+  "pwd",
+  "secret",
+  "token",
+  "accesstoken",
+  "idtoken",
+  "refreshtoken",
+  "authtoken",
+  "apikey",
+  "authorization",
+  "code",
+  "sessionid",
+  "sid",
+  "sig",
+  "signature",
+  "state",
+]);
+
+function normalizeSensitiveKey(rawKey: string): string {
+  return rawKey.toLowerCase().replace(/[_-]/g, "");
+}
+
+function redactTabUrlForDisplay(rawUrl: string): {
+  url: string;
+  redacted: boolean;
+} {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return { url: "[Redacted non-web URL]", redacted: true };
+    }
+    let redacted = false;
+    if (parsed.username || parsed.password) {
+      parsed.username = "";
+      parsed.password = "";
+      redacted = true;
+    }
+    if (parsed.hash) {
+      parsed.hash = "";
+      redacted = true;
+    }
+    for (const key of Array.from(parsed.searchParams.keys())) {
+      const value = parsed.searchParams.get(key) ?? "";
+      const normKey = normalizeSensitiveKey(key);
+      if (
+        REDACTED_QUERY_KEYS.has(normKey) ||
+        /^eyJ[A-Za-z0-9_-]{8,}\./.test(value) ||
+        /(?:access_token|refresh_token|id_token|secret|password)=/i.test(value)
+      ) {
+        parsed.searchParams.delete(key);
+        redacted = true;
+      }
+    }
+    return { url: parsed.toString(), redacted };
+  } catch {
+    return { url: "[Redacted invalid URL]", redacted: true };
+  }
+}
+
+export function sanitizeSnapshotTabsForInspection(
+  tabs: LiveSnapshotPayloadDto["preservedTabs"],
+): InspectedPreservedTab[] {
+  return tabs.map((tab) => {
+    const cleanTitle =
+      (tab.title ?? "").replace(/[\u0000-\u001F\u007F]/g, " ").trim() ||
+      "Untitled tab";
+    const safeUrl = redactTabUrlForDisplay(tab.url);
+    return {
+      url: safeUrl.url,
+      title: cleanTitle,
+      active: Boolean(tab.active),
+      pinned: Boolean(tab.pinned),
+      ...(tab.windowId ? { windowId: tab.windowId } : {}),
+      redacted: safeUrl.redacted,
+    };
+  });
+}
+
 export interface LiveSyncSnapshotItem {
   id: string;
   workspaceId: string;

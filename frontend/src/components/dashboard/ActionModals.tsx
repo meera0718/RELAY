@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { DemoNotice, EmptyState, StatusBadge } from "./StatusPrimitives";
+import type { InspectedSnapshotPayloadState } from "@/lib/relayApi";
 import type {
   ConnectionStatus,
   DashboardModalState,
@@ -216,6 +217,7 @@ export interface ActionModalsProps {
   connectionStatus: ConnectionStatus;
   isLiveMode?: boolean;
   isBusy?: boolean;
+  inspectedSnapshotPayload?: InspectedSnapshotPayloadState | null;
   onClose: () => void;
   onConfirmCapture: (payload: { sessionId: string; snapshotName: string }) => void;
   onConfirmRestoreSnapshot: (snapshotId: string) => void;
@@ -231,6 +233,7 @@ export function ActionModals({
   connectionStatus,
   isLiveMode = false,
   isBusy = false,
+  inspectedSnapshotPayload = null,
   onClose,
   onConfirmCapture,
   onConfirmRestoreSnapshot,
@@ -691,16 +694,76 @@ export function ActionModals({
                 Preserved routes ({snapshot.tabCount} total tabs,{" "}
                 {snapshot.scrollPositionSaved ? "scroll saved" : "scroll omitted"})
               </p>
-              <ul className="space-y-1.5 rounded-lg border border-divider bg-background-secondary/40 p-2.5">
-                {snapshot.preservedTabs.map((tabPath) => (
-                  <li
-                    key={tabPath}
-                    className="truncate font-mono text-xs text-foreground-secondary"
-                  >
-                    {tabPath}
-                  </li>
-                ))}
-              </ul>
+              {isLiveMode ? (
+                inspectedSnapshotPayload?.snapshotId === snapshot.id ? (
+                  inspectedSnapshotPayload.loading ? (
+                    <div className="flex items-center gap-2 rounded-lg border border-divider bg-background-secondary/40 p-3 text-xs text-muted">
+                      <Loader2 size={14} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                      <span>Loading preserved tabs from encrypted storage…</span>
+                    </div>
+                  ) : inspectedSnapshotPayload.error ? (
+                    <div className="rounded-lg border border-error/30 bg-error/10 p-3 text-xs text-error">
+                      {inspectedSnapshotPayload.error}
+                    </div>
+                  ) : inspectedSnapshotPayload.tabs.length > 0 ? (
+                    <ul className="max-h-60 space-y-2 overflow-y-auto rounded-lg border border-divider bg-background-secondary/40 p-2.5">
+                      {inspectedSnapshotPayload.tabs.map((tab, idx) => (
+                        <li
+                          key={`${tab.url}-${idx}`}
+                          className="rounded border border-divider/60 bg-surface/70 px-2.5 py-2 text-xs"
+                        >
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="truncate font-medium text-foreground">
+                              {tab.title}
+                            </span>
+                            <span className="flex shrink-0 items-center gap-1">
+                              {tab.active ? (
+                                <span className="rounded bg-accent-solid/15 px-1.5 py-0.5 text-[10px] font-medium text-accent">
+                                  Active
+                                </span>
+                              ) : null}
+                              {tab.pinned ? (
+                                <span className="rounded bg-warning/15 px-1.5 py-0.5 text-[10px] font-medium text-warning">
+                                  Pinned
+                                </span>
+                              ) : null}
+                              {tab.redacted ? (
+                                <span className="inline-flex items-center gap-0.5 rounded bg-success/15 px-1.5 py-0.5 text-[10px] font-medium text-success">
+                                  <ShieldCheck size={10} aria-hidden="true" />
+                                  Redacted
+                                </span>
+                              ) : null}
+                            </span>
+                          </div>
+                          <p className="mt-0.5 truncate font-mono text-[11px] text-muted">
+                            {tab.url}
+                          </p>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p className="rounded-lg border border-divider bg-background-secondary/40 p-3 text-xs text-muted">
+                      No tab URLs were recorded in this snapshot payload.
+                    </p>
+                  )
+                ) : (
+                  <div className="flex items-center gap-2 rounded-lg border border-divider bg-background-secondary/40 p-3 text-xs text-muted">
+                    <Loader2 size={14} className="animate-spin motion-reduce:animate-none" aria-hidden="true" />
+                    <span>Loading preserved tabs…</span>
+                  </div>
+                )
+              ) : (
+                <ul className="space-y-1.5 rounded-lg border border-divider bg-background-secondary/40 p-2.5">
+                  {snapshot.preservedTabs.map((tabPath) => (
+                    <li
+                      key={tabPath}
+                      className="truncate font-mono text-xs text-foreground-secondary"
+                    >
+                      {tabPath}
+                    </li>
+                  ))}
+                </ul>
+              )}
             </div>
 
             <div className="flex flex-col-reverse gap-2 border-t border-divider pt-4 sm:flex-row sm:justify-end">

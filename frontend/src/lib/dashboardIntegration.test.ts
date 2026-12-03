@@ -21,7 +21,11 @@ import {
   saveLocalTabHistoryPreferences,
   validateChromeExtensionId,
 } from "./extensionBridge";
-import { createRelayApiClient, RelayApiError } from "./relayApi";
+import {
+  createRelayApiClient,
+  RelayApiError,
+  sanitizeSnapshotTabsForInspection,
+} from "./relayApi";
 import {
   clearStoredAuthSession,
   getConfiguredExtensionId,
@@ -2030,5 +2034,67 @@ describe("Stage 29: Real Dashboard Integration (Auth, API, Extension Bridge, Tim
 
     const invalidIdResult = await notifyExtensionRemoteUpdate("not-valid-id");
     assert.equal(invalidIdResult, false);
+  });
+
+  it("fetches and sanitizes all preserved tab names and URLs for live snapshot inspection with privacy redaction", async () => {
+    const sampleSession: RelayLiveAuthSession = {
+      accessToken: "token-inspect",
+      refreshToken: "refresh-inspect",
+      expiresAt: new Date(Date.now() + 60 * 60_000).toISOString(),
+      apiBaseUrl: PRODUCTION_API_BASE_URL,
+      user: { id: "u-1", email: "user@relay.dev" },
+    };
+
+    const client = createRelayApiClient({
+      getSession: () => sampleSession,
+      fetchFn: async () =>
+        new Response(
+          JSON.stringify({
+            data: {
+              snapshotId: "snap-5-tabs",
+              workspaceId: "ws-1",
+              sessionId: "sess-1",
+              parentSnapshotId: null,
+              name: "5 Tab Capture",
+              description: "Test capture",
+              trigger: "manual",
+              tabCount: 5,
+              formDraftCount: 0,
+              scrollPositionSaved: false,
+              sizeBytes: 512,
+              checksumSha256: "a".repeat(64),
+              capturedAt: "2026-12-03T10:00:00.000Z",
+              preservedTabs: [
+                { url: "https://relay-zh6r.vercel.app/", title: "RELAY Dashboard", active: true, pinned: true, windowId: "1" },
+                { url: "https://admin:secret123@github.com/org/repo?access_token=abc&tab=code#section", title: "GitHub Repo", active: false, pinned: false, windowId: "1" },
+                { url: "https://docs.example.com/guide?token=jwt123&page=2", title: "Docs Guide", active: false, pinned: false, windowId: "1" },
+                { url: "https://mail.example.com/inbox", title: "Inbox\u0000Mail", active: false, pinned: false, windowId: "1" },
+                { url: "https://calendar.example.com/week", title: "   ", active: false, pinned: false, windowId: "1" },
+              ],
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+    });
+
+    const payload = await client.getSnapshotPayload("snap-5-tabs");
+    const inspectedTabs = sanitizeSnapshotTabsForInspection(payload.preservedTabs);
+    assert.equal(inspectedTabs.length, 5);
+    assert.deepEqual(inspectedTabs[0], {
+      url: "https://relay-zh6r.vercel.app/",
+      title: "RELAY Dashboard",
+      active: true,
+      pinned: true,
+      windowId: "1",
+      redacted: false,
+    });
+    assert.equal(inspectedTabs[1]?.url, "https://github.com/org/repo?tab=code");
+    assert.equal(inspectedTabs[1]?.redacted, true);
+    assert.equal(inspectedTabs[1]?.url.includes("secret123"), false);
+    assert.equal(inspectedTabs[1]?.url.includes("access_token"), false);
+    assert.equal(inspectedTabs[2]?.url, "https://docs.example.com/guide?page=2");
+    assert.equal(inspectedTabs[2]?.redacted, true);
+    assert.equal(inspectedTabs[3]?.title, "Inbox Mail");
+    assert.equal(inspectedTabs[4]?.title, "Untitled tab");
   });
 });

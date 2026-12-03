@@ -35,6 +35,8 @@ import {
 import {
   createRelayApiClient,
   RelayApiError,
+  sanitizeSnapshotTabsForInspection,
+  type InspectedSnapshotPayloadState,
   type LiveConflictDto,
   type LiveDeviceDto,
   type LiveSnapshotPayloadDto,
@@ -753,6 +755,8 @@ export function DashboardShell({
   const inFlightLiveRefreshRef = useRef<Promise<boolean> | null>(null);
   const inFlightBridgeProbeRef = useRef<Promise<ExtensionBridgeResult> | null>(null);
   const lastExtSyncMarkerRef = useRef<string | null>(null);
+  const inspectedPayloadCacheRef = useRef<Map<string, InspectedSnapshotPayloadState>>(new Map());
+  const [inspectedPayload, setInspectedPayload] = useState<InspectedSnapshotPayloadState | null>(null);
   const livePreferencesRef = useRef<DashboardState["preferences"] | null>(livePreferences);
   const apiClientRef = useRef<ReturnType<typeof createRelayApiClient> | null>(null);
 
@@ -1154,6 +1158,58 @@ export function DashboardShell({
       unsubscribe();
     };
   }, [isLiveMode, liveSessionUserId, liveActiveWorkspaceId]);
+
+  useEffect(() => {
+    if (!isLiveMode || modalState?.type !== "inspect-snapshot") {
+      return;
+    }
+    const targetSnapshotId = modalState.snapshotId;
+    const cached = inspectedPayloadCacheRef.current.get(targetSnapshotId);
+    let cancelled = false;
+    const timerId = window.setTimeout(() => {
+      if (cancelled) return;
+      if (cached && !cached.error) {
+        setInspectedPayload(cached);
+        return;
+      }
+      setInspectedPayload({
+        snapshotId: targetSnapshotId,
+        loading: true,
+        error: null,
+        tabs: [],
+      });
+      void getApiClient()
+        .getSnapshotPayload(targetSnapshotId)
+        .then((payload) => {
+          if (cancelled) return;
+          const nextState: InspectedSnapshotPayloadState = {
+            snapshotId: targetSnapshotId,
+            loading: false,
+            error: null,
+            tabs: sanitizeSnapshotTabsForInspection(payload.preservedTabs),
+          };
+          inspectedPayloadCacheRef.current.set(targetSnapshotId, nextState);
+          setInspectedPayload(nextState);
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          setInspectedPayload({
+            snapshotId: targetSnapshotId,
+            loading: false,
+            error:
+              err instanceof Error
+                ? err.message
+                : "Unable to load preserved tabs from backend storage.",
+            tabs: [],
+          });
+        });
+    }, 0);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timerId);
+    };
+  }, [isLiveMode, modalState, getApiClient]);
 
   const activeWorkspace = useMemo(() => {
     if (isLiveMode && liveWorkspaces.length > 0) {
@@ -2617,6 +2673,7 @@ export function DashboardShell({
         connectionStatus={state.connectionStatus}
         isLiveMode={isLiveMode}
         isBusy={isCapturing || isRestoring}
+        inspectedSnapshotPayload={inspectedPayload}
         onClose={handleCloseModal}
         onConfirmCapture={handleConfirmCapture}
         onConfirmRestoreSnapshot={executeRestoreSnapshot}
