@@ -14,6 +14,7 @@ import {
   notifyExtensionRemoteUpdate,
   probeRelayExtension,
   reconcileCaptureActivitiesWithSnapshots,
+  resolveDashboardLastSyncError,
   resolveDashboardNetworkStatusLabel,
   resolveDashboardRemoteSnapshotCount,
   resolveDashboardSavedSnapshotCount,
@@ -2096,5 +2097,87 @@ describe("Stage 29: Real Dashboard Integration (Auth, API, Extension Bridge, Tim
     assert.equal(inspectedTabs[2]?.redacted, true);
     assert.equal(inspectedTabs[3]?.title, "Inbox Mail");
     assert.equal(inspectedTabs[4]?.title, "Untitled tab");
+  });
+
+  it("suppresses stale local_snapshot_missing warnings when cloud sync succeeded and preserves real active sync errors", () => {
+    const staleMissingBridge = {
+      connected: true as const,
+      extensionId: PRODUCTION_EXTENSION_ID,
+      telemetry: {
+        connectionState: "cloud_target_configured" as const,
+        cloudSyncEnabled: true,
+        extensionVersion: "0.1.0",
+        lastCaptureAt: "2026-12-03T10:00:00.000Z",
+        lastCapturedTabCount: 5,
+        lastOmittedTabCount: 0,
+        lastRedactedUrlCount: 0,
+        networkSyncStatus: {
+          state: "online_synced" as const,
+          label: "Online and synced",
+          detail: "All local snapshots are preserved and synchronized.",
+          online: true,
+        },
+        storageUsage: {
+          available: true,
+          snapshotCount: 50,
+          totalBytes: 1024,
+          health: "healthy" as const,
+          pendingUploadCount: 0,
+          failedOrPausedQueueCount: 0,
+        },
+        outbox: {
+          pendingCount: 0,
+          inFlightCount: 0,
+          retryScheduledCount: 0,
+          authPausedCount: 0,
+          deadLetterCount: 34,
+          unrecoverableCount: 34,
+          completedCount: 10,
+          lastErrorCategory: "local_snapshot_missing",
+          lastErrorMessage: "Local snapshot no longer present in local storage",
+        },
+        sync: {
+          lastSyncAt: "2026-12-03T10:05:00.000Z",
+          lastSyncStatus: "synced",
+          lastSyncMessage: "Cloud sync complete",
+        },
+        lastSyncError: null,
+        lastInterruptionClassification: null,
+      },
+    };
+
+    assert.equal(
+      resolveDashboardLastSyncError({ liveError: null, extensionBridge: staleMissingBridge }),
+      null,
+    );
+
+    const activeErrorBridge = {
+      ...staleMissingBridge,
+      telemetry: {
+        ...staleMissingBridge.telemetry,
+        networkSyncStatus: {
+          state: "sync_failed" as const,
+          label: "Synchronization failed",
+          detail: "1 queued operation(s) require retry.",
+          online: true,
+        },
+        outbox: {
+          ...staleMissingBridge.telemetry.outbox,
+          deadLetterCount: 1,
+          unrecoverableCount: 0,
+          lastErrorCategory: "error",
+          lastErrorMessage: "Backend unavailable (503)",
+        },
+        lastSyncError: "Backend unavailable (503)",
+      },
+    };
+    assert.equal(
+      resolveDashboardLastSyncError({ liveError: null, extensionBridge: activeErrorBridge }),
+      "Backend unavailable (503)",
+    );
+    assert.equal(
+      resolveDashboardLastSyncError({ liveError: "Dashboard API failed", extensionBridge: staleMissingBridge }),
+      "Dashboard API failed",
+    );
   });
 });

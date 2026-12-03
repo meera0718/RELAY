@@ -3,6 +3,7 @@ import { Camera, Monitor, RefreshCw, ShieldCheck } from "lucide-react";
 import { StatusBadge } from "./StatusPrimitives";
 import {
   deriveDashboardExtensionStripState,
+  resolveDashboardLastSyncError,
   resolveDashboardRemoteSnapshotCount,
   resolveDashboardSavedSnapshotCount,
   type ExtensionBridgeResult,
@@ -284,7 +285,10 @@ export function StatsGrid({
         const effectiveSyncAt =
           extTelemetry?.sync.lastSyncAt ?? lastSyncAt ?? metrics.latestCaptureAt;
         const effectiveError =
-          extTelemetry?.lastSyncError ?? extTelemetry?.outbox.lastErrorMessage ?? lastSyncError ?? null;
+          resolveDashboardLastSyncError({
+            liveError: lastSyncError,
+            extensionBridge,
+          }) ?? null;
         const netLabel =
           networkStatusLabel ??
           extTelemetry?.networkSyncStatus?.label ??

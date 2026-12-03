@@ -432,6 +432,37 @@ export function resolveDashboardNetworkStatusLabel(input: {
   return undefined;
 }
 
+export function resolveDashboardLastSyncError(input: {
+  liveError?: string | null;
+  extensionBridge?: ExtensionBridgeResult | null;
+}): string | null {
+  if (input.liveError) {
+    return input.liveError;
+  }
+  if (!input.extensionBridge?.connected) {
+    return null;
+  }
+  const telemetry = input.extensionBridge.telemetry;
+  if (telemetry.networkSyncStatus?.state === "online_synced") {
+    return telemetry.lastSyncError ?? null;
+  }
+  const candidate =
+    telemetry.lastSyncError ?? telemetry.outbox.lastErrorMessage ?? null;
+  if (!candidate) {
+    return null;
+  }
+  const actionableOutboxCount =
+    computeAuthoritativeOutboxCounts(telemetry.outbox).totalActionableCount;
+  if (
+    telemetry.outbox.lastErrorCategory === "local_snapshot_missing" ||
+    (actionableOutboxCount === 0 &&
+      /^Local snapshot (?:no longer present|missing)/i.test(candidate))
+  ) {
+    return null;
+  }
+  return candidate;
+}
+
 export interface DashboardExtensionStripState {
   localSnapshotsDisplay: string;
   localSnapshotsAvailable: boolean;

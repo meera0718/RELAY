@@ -856,9 +856,6 @@ export function createLocalPersistenceStore(options?: {
         lastErrorCategory: null,
       };
       let latestErrorTime = "";
-      let latestFallbackErrorTime = "";
-      let fallbackErrorMessage: string | null = null;
-      let fallbackErrorCategory: string | null = null;
       for (const item of all) {
         switch (item.status) {
           case "pending":
@@ -883,24 +880,18 @@ export function createLocalPersistenceStore(options?: {
             summary.completedCount += 1;
             break;
         }
-        if (item.status !== "completed" && item.lastErrorMessage) {
+        if (
+          item.status !== "completed" &&
+          item.lastErrorMessage &&
+          item.lastErrorCategory !== "local_snapshot_missing"
+        ) {
           const errTs = item.lastAttemptAt ?? item.createdAt;
-          if (item.lastErrorCategory === "local_snapshot_missing") {
-            if (errTs >= latestFallbackErrorTime) {
-              latestFallbackErrorTime = errTs;
-              fallbackErrorMessage = item.lastErrorMessage;
-              fallbackErrorCategory = item.lastErrorCategory;
-            }
-          } else if (errTs >= latestErrorTime) {
+          if (errTs >= latestErrorTime) {
             latestErrorTime = errTs;
             summary.lastErrorMessage = item.lastErrorMessage;
             summary.lastErrorCategory = item.lastErrorCategory;
           }
         }
-      }
-      if (!summary.lastErrorMessage && fallbackErrorMessage) {
-        summary.lastErrorMessage = fallbackErrorMessage;
-        summary.lastErrorCategory = fallbackErrorCategory;
       }
       return summary;
     },

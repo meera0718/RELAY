@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import {
   deriveDashboardUploadQueueCounts,
+  resolveDashboardLastSyncError,
   resolveDashboardRemoteSnapshotCount,
   type ExtensionBridgeResult,
 } from "@/lib/extensionBridge";
@@ -367,11 +368,14 @@ export function SyncActivityView({
                 extensionBridge.telemetry.remoteSnapshotCount,
             })}{" "}
             · Error:{" "}
-            <span className={extensionBridge.telemetry.lastSyncError || extensionBridge.telemetry.outbox.lastErrorMessage ? "text-error" : ""}>
-              {extensionBridge.telemetry.lastSyncError ??
-                extensionBridge.telemetry.outbox.lastErrorMessage ??
-                "None"}
-            </span>
+            {(() => {
+              const extErr = resolveDashboardLastSyncError({ extensionBridge });
+              return (
+                <span className={extErr ? "text-error" : ""}>
+                  {extErr ?? "None"}
+                </span>
+              );
+            })()}
             {" "}· Local restoration works 100% offline from IndexedDB; remote/cross-device restoration requires internet &amp; authentication.
           </p>
         </section>

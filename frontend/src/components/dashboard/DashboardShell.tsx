@@ -25,6 +25,7 @@ import {
   notifyExtensionRemoteUpdate,
   probeRelayExtension,
   reconcileCaptureActivitiesWithSnapshots,
+  resolveDashboardLastSyncError,
   resolveDashboardNetworkStatusLabel,
   resolveDashboardSavedSnapshotCount,
   saveLocalTabHistoryPreferences,
@@ -2323,7 +2324,7 @@ export function DashboardShell({
               browserOnline={browserOnline}
               isLiveMode={isLiveMode}
               lastSyncAt={isLiveMode ? liveLastSyncedAt : state.lastSyncAt}
-              lastSyncError={liveError ?? (extensionBridge?.connected ? extensionBridge.telemetry.lastSyncError ?? extensionBridge.telemetry.outbox.lastErrorMessage ?? null : null)}
+              lastSyncError={resolveDashboardLastSyncError({ liveError, extensionBridge })}
               networkStatusLabel={dashboardNetworkStatusLabel}
               onNavigateSection={setActiveSection}
             />
@@ -2490,7 +2491,7 @@ export function DashboardShell({
             isSyncing={isSyncing || liveLoading}
             isLiveMode={isLiveMode}
             networkStatusLabel={dashboardNetworkStatusLabel}
-            lastSyncError={liveError ?? (extensionBridge?.connected ? extensionBridge.telemetry.lastSyncError ?? extensionBridge.telemetry.outbox.lastErrorMessage ?? null : null)}
+            lastSyncError={resolveDashboardLastSyncError({ liveError, extensionBridge })}
             devices={isLiveMode ? liveDevices : []}
             extensionBridge={extensionBridge}
             globalSearchQuery={searchQuery}
