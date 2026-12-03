@@ -233,9 +233,11 @@ export async function refreshStoredAuthSession(
         body: JSON.stringify({ refreshToken: current.refreshToken }),
         signal: controller.signal,
       });
-      if (res.status >= 500) {
+      if (res.status === 429 || res.status === 408 || res.status >= 500) {
         throw new RelayAuthTransientError(
-          `Backend auth refresh temporarily unavailable (${res.status}).`,
+          res.status === 429
+            ? "Backend auth refresh rate-limited (429); retry shortly."
+            : `Backend auth refresh temporarily unavailable (${res.status}).`,
         );
       }
       if (!res.ok) {

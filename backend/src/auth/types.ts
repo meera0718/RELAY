@@ -5,7 +5,10 @@ export interface AuthenticatedUser {
 
 export type AuthVerificationResult =
   | { ok: true; user: AuthenticatedUser }
-  | { ok: false; reason: "invalid_token" | "provider_unavailable" };
+  | {
+      ok: false;
+      reason: "invalid_token" | "provider_unavailable" | "rate_limited";
+    };
 
 export type AuthSessionExchangeResult =
   | {
@@ -18,7 +21,11 @@ export type AuthSessionExchangeResult =
     }
   | {
       ok: false;
-      reason: "invalid_credentials" | "invalid_token" | "provider_unavailable";
+      reason:
+        | "invalid_credentials"
+        | "invalid_token"
+        | "provider_unavailable"
+        | "rate_limited";
       message: string;
     };
 

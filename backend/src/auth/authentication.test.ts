@@ -5,6 +5,7 @@ import { parseConfig, type AppConfig } from "../config.js";
 import type { RelaySupabaseClient } from "../database/client.js";
 import { createAuthenticatePreHandler } from "./authentication.js";
 import type { AuthMeResponse } from "./routes.js";
+import { classifySupabaseAuthError } from "./supabase.js";
 import type { AuthTokenVerifier } from "./types.js";
 
 const baseTestConfig: AppConfig = {
@@ -712,6 +713,83 @@ describe("RELAY backend authentication foundation", () => {
       expect(patchRes.json()).toMatchObject({
         data: { autoCaptureIntervalSec: 30, notifyOnSyncFailure: false },
       });
+    });
+
+    it("classifies upstream Supabase 429 and 5xx failures as retryable instead of invalid credentials", async () => {
+      expect(classifySupabaseAuthError({ status: 429 })).toBe("rate_limited");
+      expect(
+        classifySupabaseAuthError({ code: "over_request_rate_limit" }),
+      ).toBe("rate_limited");
+      expect(
+        classifySupabaseAuthError({ name: "AuthRetryableFetchError", status: 0 }),
+      ).toBe("provider_unavailable");
+      expect(classifySupabaseAuthError({ status: 503 })).toBe(
+        "provider_unavailable",
+      );
+      expect(classifySupabaseAuthError({ status: 400 })).toBe(
+        "invalid_or_rejected",
+      );
+
+      let refreshMode: "rate_limited" | "provider_unavailable" | "invalid_token" =
+        "rate_limited";
+      const app = await buildApp(baseTestConfig, {
+        authVerifier: {
+          async verifyAccessToken() {
+            return { ok: false, reason: "invalid_token" };
+          },
+          async refreshSession() {
+            if (refreshMode === "rate_limited") {
+              return {
+                ok: false,
+                reason: "rate_limited",
+                message: "Authentication rate limit reached; please retry shortly",
+              };
+            }
+            if (refreshMode === "provider_unavailable") {
+              return {
+                ok: false,
+                reason: "provider_unavailable",
+                message: "Authentication service is unavailable",
+              };
+            }
+            return {
+              ok: false,
+              reason: "invalid_token",
+              message: "Refresh token is invalid or expired",
+            };
+          },
+        },
+      });
+      activeApps.push(app);
+
+      refreshMode = "rate_limited";
+      const res429 = await app.inject({
+        method: "POST",
+        url: "/api/v1/auth/refresh",
+        payload: { refreshToken: "refresh-token-valid-format" },
+      });
+      expect(res429.statusCode).toBe(429);
+      expect(res429.json<ApiErrorResponse>().error.code).toBe("RATE_LIMITED");
+
+      refreshMode = "provider_unavailable";
+      const res503 = await app.inject({
+        method: "POST",
+        url: "/api/v1/auth/refresh",
+        payload: { refreshToken: "refresh-token-valid-format" },
+      });
+      expect(res503.statusCode).toBe(503);
+      expect(res503.json<ApiErrorResponse>().error.code).toBe(
+        "AUTH_SERVICE_UNAVAILABLE",
+      );
+
+      refreshMode = "invalid_token";
+      const res401 = await app.inject({
+        method: "POST",
+        url: "/api/v1/auth/refresh",
+        payload: { refreshToken: "refresh-token-valid-format" },
+      });
+      expect(res401.statusCode).toBe(401);
+      expect(res401.json<ApiErrorResponse>().error.code).toBe("UNAUTHORIZED");
     });
   });
 });

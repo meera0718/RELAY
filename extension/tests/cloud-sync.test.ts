@@ -539,4 +539,217 @@ describe("Stage 24: Reliable Cloud Sync Engine, Auth Lifecycle & Incremental Dow
     expect(third.cursor).toBe("2026-12-01T12:00:00.000Z");
     expect(requestedCursors[2]).toBe("2026-12-01T12:00:00.000Z");
   });
+
+  it("preserves refresh tokens across transient 429/408/5xx, network errors, and malformed responses; handles rotation, concurrency, 401, and outbox recovery", async () => {
+    const idb = createMockIndexedDbFactory();
+    const storage = createMemoryStorage();
+    const localStore = createLocalPersistenceStore({ indexedDbFactory: idb.factory });
+    await localStore.initialize();
+
+    const nowValue = { ms: Date.parse("2026-12-03T03:00:00.000Z") };
+    let online = true;
+    let refreshMode:
+      | "rotate"
+      | "429"
+      | "408"
+      | "503"
+      | "502"
+      | "network"
+      | "malformed_json"
+      | "malformed_missing_token"
+      | "401" = "rotate";
+    let refreshHttpCalls = 0;
+    let currentAccessToken = "access-1";
+    let currentRefreshToken = "refresh-1";
+    let uploadedCount = 0;
+
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith("/api/v1/auth/sign-in")) {
+        return new Response(
+          JSON.stringify({
+            accessToken: "access-1",
+            refreshToken: "refresh-1",
+            expiresAt: new Date(nowValue.ms + 5 * 60_000).toISOString(),
+            user: { id: "11111111-1111-4111-8111-111111111111", email: "user@relay.dev" },
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url.endsWith("/api/v1/auth/refresh")) {
+        refreshHttpCalls += 1;
+        const reqBody = JSON.parse(String(init?.body ?? "{}")) as { refreshToken?: string };
+        expect(reqBody.refreshToken).toBe(currentRefreshToken);
+
+        if (refreshMode === "network") {
+          throw new TypeError("Network connection dropped");
+        }
+        if (refreshMode === "429") {
+          return new Response(JSON.stringify({ error: { code: "RATE_LIMITED" } }), { status: 429 });
+        }
+        if (refreshMode === "408") {
+          return new Response(JSON.stringify({ error: { code: "TIMEOUT" } }), { status: 408 });
+        }
+        if (refreshMode === "503") {
+          return new Response(JSON.stringify({ error: { code: "AUTH_SERVICE_UNAVAILABLE" } }), { status: 503 });
+        }
+        if (refreshMode === "502") {
+          return new Response("Bad Gateway", { status: 502 });
+        }
+        if (refreshMode === "malformed_json") {
+          return new Response("<html>unexpected proxy body</html>", { status: 200 });
+        }
+        if (refreshMode === "malformed_missing_token") {
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+        if (refreshMode === "401") {
+          return new Response(
+            JSON.stringify({ error: { code: "UNAUTHORIZED", message: "Refresh token is invalid or expired" } }),
+            { status: 401 },
+          );
+        }
+
+        const step = refreshHttpCalls;
+        currentAccessToken = `access-rotated-${step}`;
+        currentRefreshToken = `refresh-rotated-${step}`;
+        return new Response(
+          JSON.stringify({
+            accessToken: currentAccessToken,
+            refreshToken: currentRefreshToken,
+            expiresAt: new Date(nowValue.ms + 60 * 60_000).toISOString(),
+            user: { id: "11111111-1111-4111-8111-111111111111", email: "user@relay.dev" },
+          }),
+          { status: 200 },
+        );
+      }
+
+      if (url.includes("/api/v1/sessions/") && url.endsWith("/snapshots")) {
+        const authHeader = (init?.headers as Record<string, string>)?.Authorization ?? "";
+        if (authHeader !== `Bearer ${currentAccessToken}`) {
+          return new Response(JSON.stringify({ error: { code: "UNAUTHORIZED" } }), { status: 401 });
+        }
+        uploadedCount += 1;
+        return new Response(
+          JSON.stringify({ data: { id: `snap-cloud-${uploadedCount}`, syncStatus: "synced" } }),
+          { status: 201 },
+        );
+      }
+
+      return new Response(JSON.stringify({ data: [], sync: { hasMore: false } }), { status: 200 });
+    };
+
+    const authManager = createExtensionAuthManager({
+      storage,
+      localStore,
+      fetchFn: mockFetch,
+      nowMs: () => nowValue.ms,
+    });
+
+    await authManager.connectWithCredentials({
+      apiBaseUrl: "http://localhost:4000",
+      email: "user@relay.dev",
+      password: "valid-password",
+    });
+
+    // Advance past token expiry so automatic refresh runs.
+    nowValue.ms += 10 * 60_000;
+
+    // 1. Transient HTTP failures (429, 408, 503, 502), network errors, and malformed 200 responses
+    // must preserve refreshToken and keep needsReauth = false.
+    for (const mode of ["429", "408", "503", "502", "network", "malformed_json", "malformed_missing_token"] as const) {
+      refreshMode = mode;
+      expect(await authManager.getValidAccessToken()).toBeNull();
+      const statusAfter = await authManager.getStatus();
+      expect(statusAfter.needsReauth).toBe(false);
+      expect(statusAfter.email).toBe("user@relay.dev");
+      const rawWrapper = storage.map.get("relayCloudAuthSession") as { session?: { refreshToken?: string | null } };
+      expect(rawWrapper.session?.refreshToken).toBe("refresh-1");
+    }
+
+    // 2. Concurrent refresh calls share one HTTP request (single-flight) and persist rotated token.
+    refreshMode = "rotate";
+    const callsBeforeConcurrent = refreshHttpCalls;
+    const [tokA, tokB, tokC] = await Promise.all([
+      authManager.getValidAccessToken(),
+      authManager.refreshAccessToken(),
+      authManager.getValidAccessToken(),
+    ]);
+    expect(refreshHttpCalls).toBe(callsBeforeConcurrent + 1);
+    expect(tokA).toBe(currentAccessToken);
+    expect(tokB).toBe(tokA);
+    expect(tokC).toBe(tokA);
+
+    const rotatedWrapper = storage.map.get("relayCloudAuthSession") as {
+      session?: { refreshToken?: string | null; accessToken?: string };
+      needsReauth?: boolean;
+    };
+    expect(rotatedWrapper.session?.refreshToken).toBe(currentRefreshToken);
+    expect(rotatedWrapper.needsReauth).toBe(false);
+
+    // 3. Even if accessToken is empty in storage while refreshToken exists and !needsReauth, refresh succeeds.
+    await storage.set({
+      relayCloudAuthSession: {
+        session: {
+          userId: "11111111-1111-4111-8111-111111111111",
+          email: "user@relay.dev",
+          accessToken: "",
+          refreshToken: currentRefreshToken,
+          expiresAt: new Date(nowValue.ms + 60 * 60_000).toISOString(),
+          apiBaseUrl: "http://localhost:4000",
+          authenticatedAt: new Date(nowValue.ms).toISOString(),
+        },
+        needsReauth: false,
+      },
+    });
+    const recoveredEmptyAccess = await authManager.getValidAccessToken();
+    expect(recoveredEmptyAccess).toBe(currentAccessToken);
+
+    // 4. Genuine 401 pauses uploads cleanly in outbox without losing local snapshots; re-auth resumes them.
+    const coordinator = createPreservationCoordinator({
+      browserApi: createBrowserMock(),
+      storage,
+      localStore,
+      fetchFn: mockFetch,
+      getAccessToken: () => authManager.getValidAccessToken(),
+      refreshAccessToken: () => authManager.refreshAccessToken(),
+      isOnline: () => online,
+      nowMs: () => nowValue.ms,
+    });
+    await coordinator.updateCloudTarget({
+      enabled: true,
+      apiBaseUrl: "http://localhost:4000",
+      sessionId: "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+    });
+
+    nowValue.ms += 120 * 60_000;
+    refreshMode = "401";
+    const captureDuring401 = await coordinator.triggerManualCapture();
+    expect(captureDuring401.cloudOutcome).toBe("auth_required");
+
+    const status401 = await authManager.getStatus();
+    expect(status401.authenticated).toBe(false);
+    expect(status401.needsReauth).toBe(true);
+    expect(status401.email).toBe("user@relay.dev");
+
+    const outboxAfter401 = await localStore.getOutboxSummary();
+    expect(outboxAfter401.authPausedCount).toBe(1);
+
+    // Sign back in -> resumePausedOutboxOnAuth requeues auth_paused items and retry uploads them.
+    currentAccessToken = "access-1";
+    currentRefreshToken = "refresh-1";
+    refreshMode = "rotate";
+    const reAuth = await authManager.connectWithCredentials({
+      apiBaseUrl: "http://localhost:4000",
+      email: "user@relay.dev",
+      password: "valid-password",
+    });
+    expect(reAuth.ok).toBe(true);
+
+    const retryRes = await coordinator.retryOutboxQueue();
+    expect(retryRes.succeeded).toBe(1);
+    const outboxAfterRecovery = await localStore.getOutboxSummary();
+    expect(outboxAfterRecovery.authPausedCount).toBe(0);
+    expect(outboxAfterRecovery.completedCount).toBe(1);
+  });
 });

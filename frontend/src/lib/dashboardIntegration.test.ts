@@ -30,6 +30,8 @@ import {
   PRODUCTION_API_BASE_URL,
   PRODUCTION_DASHBOARD_ORIGIN,
   PRODUCTION_EXTENSION_ID,
+  refreshStoredAuthSession,
+  RelayAuthTransientError,
   resetPasswordWithRelayBackend,
   saveStoredAuthSession,
   setConfiguredExtensionId,
@@ -1812,5 +1814,31 @@ describe("Stage 29: Real Dashboard Integration (Auth, API, Extension Bridge, Tim
       }),
       "Online and synced",
     );
+  });
+
+  it("treats HTTP 429 and 408 as transient failures in dashboard session refresh without clearing stored session", async () => {
+    const sampleSession: RelayLiveAuthSession = {
+      accessToken: "expired-access",
+      refreshToken: "refresh-1",
+      expiresAt: new Date(Date.now() - 60_000).toISOString(),
+      apiBaseUrl: "http://localhost:4000",
+      user: { id: "u-1", email: "op@relay.dev" },
+    };
+
+    for (const status of [429, 408, 503]) {
+      await assert.rejects(
+        refreshStoredAuthSession(
+          sampleSession,
+          async () => new Response(JSON.stringify({ error: { code: "TRANSIENT" } }), { status }),
+        ),
+        (err: unknown) => err instanceof RelayAuthTransientError,
+      );
+    }
+
+    const res401 = await refreshStoredAuthSession(
+      sampleSession,
+      async () => new Response(JSON.stringify({ error: { code: "UNAUTHORIZED" } }), { status: 401 }),
+    );
+    assert.equal(res401, null);
   });
 });

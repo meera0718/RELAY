@@ -87,6 +87,16 @@ export function createAuthenticatePreHandler(
     }
 
     if (!verification.ok) {
+      if (verification.reason === "rate_limited") {
+        await reply.status(429).send({
+          error: {
+            code: "RATE_LIMITED",
+            message: "Authentication rate limit reached; please retry shortly",
+          },
+        });
+        return;
+      }
+
       if (verification.reason === "provider_unavailable") {
         request.log.error("Supabase authentication verification unavailable");
         await reply.status(503).send({

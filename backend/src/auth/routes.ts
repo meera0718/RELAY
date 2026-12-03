@@ -202,13 +202,20 @@ export async function registerAuthRoutes(
       );
 
       if (!result.ok) {
-        const status = result.reason === "provider_unavailable" ? 503 : 401;
+        const status =
+          result.reason === "rate_limited"
+            ? 429
+            : result.reason === "provider_unavailable"
+              ? 503
+              : 401;
         return reply.status(status).send({
           error: {
             code:
-              result.reason === "provider_unavailable"
-                ? "AUTH_SERVICE_UNAVAILABLE"
-                : "UNAUTHORIZED",
+              result.reason === "rate_limited"
+                ? "RATE_LIMITED"
+                : result.reason === "provider_unavailable"
+                  ? "AUTH_SERVICE_UNAVAILABLE"
+                  : "UNAUTHORIZED",
             message: result.message,
           },
         });
@@ -257,13 +264,20 @@ export async function registerAuthRoutes(
       const result = await options.authVerifier.refreshSession(body.refreshToken);
 
       if (!result.ok) {
-        const status = result.reason === "provider_unavailable" ? 503 : 401;
+        const status =
+          result.reason === "rate_limited"
+            ? 429
+            : result.reason === "provider_unavailable"
+              ? 503
+              : 401;
         return reply.status(status).send({
           error: {
             code:
-              result.reason === "provider_unavailable"
-                ? "AUTH_SERVICE_UNAVAILABLE"
-                : "UNAUTHORIZED",
+              result.reason === "rate_limited"
+                ? "RATE_LIMITED"
+                : result.reason === "provider_unavailable"
+                  ? "AUTH_SERVICE_UNAVAILABLE"
+                  : "UNAUTHORIZED",
             message: result.message,
           },
         });

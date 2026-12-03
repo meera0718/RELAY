@@ -15,6 +15,53 @@ interface StoredAuthWrapper {
   needsReauth: boolean;
 }
 
+const DEFINITIVE_INVALID_REFRESH_CODES = new Set([
+  "UNAUTHORIZED",
+  "INVALID_TOKEN",
+  "INVALID_REFRESH_TOKEN",
+  "INVALID_GRANT",
+  "REFRESH_TOKEN_NOT_FOUND",
+  "REFRESH_TOKEN_ALREADY_USED",
+]);
+
+function isTransientRefreshStatus(status: number): boolean {
+  return status === 429 || status === 408 || status >= 500;
+}
+
+function isConfirmedInvalidRefreshPayload(body: unknown): boolean {
+  if (!body || typeof body !== "object") {
+    return false;
+  }
+  const obj = body as {
+    error?: { code?: unknown; message?: unknown };
+    code?: unknown;
+    error_description?: unknown;
+  };
+  const rawCode =
+    typeof obj.error?.code === "string"
+      ? obj.error.code
+      : typeof obj.code === "string"
+        ? obj.code
+        : "";
+  if (DEFINITIVE_INVALID_REFRESH_CODES.has(rawCode.trim().toUpperCase())) {
+    return true;
+  }
+  const rawMessage =
+    typeof obj.error?.message === "string"
+      ? obj.error.message
+      : typeof obj.error_description === "string"
+        ? obj.error_description
+        : "";
+  const lowerMessage = rawMessage.toLowerCase();
+  return (
+    lowerMessage.includes("refresh token") &&
+    (lowerMessage.includes("invalid") ||
+      lowerMessage.includes("expired") ||
+      lowerMessage.includes("revoked") ||
+      lowerMessage.includes("not found"))
+  );
+}
+
 function normalizeBaseUrl(rawUrl: string): string {
   const parsed = new URL(rawUrl.trim());
   if (parsed.protocol === "https:") {
@@ -135,9 +182,10 @@ export function createExtensionAuthManager(deps: {
     const promise = (async (): Promise<string | null> => {
       const current = await readWrapper();
       const session = current.session;
-      if (!session?.refreshToken) {
+      const currentRefreshToken = session?.refreshToken?.trim() ?? "";
+      if (!session || !currentRefreshToken) {
         await writeWrapper({
-          session: session ? { ...session, accessToken: "" } : null,
+          session: session ? { ...session, accessToken: "", refreshToken: null } : null,
           needsReauth: true,
         });
         return null;
@@ -147,38 +195,76 @@ export function createExtensionAuthManager(deps: {
         const res = await fetcher(`${session.apiBaseUrl}/api/v1/auth/refresh`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ refreshToken: session.refreshToken }),
+          body: JSON.stringify({ refreshToken: currentRefreshToken }),
         });
 
         if (!res.ok) {
-          await writeWrapper({
-            session: { ...session, accessToken: "", refreshToken: null },
-            needsReauth: true,
-          });
+          if (isTransientRefreshStatus(res.status)) {
+            // Preserve refreshToken and avoid marking needsReauth on temporary 429/408/5xx responses.
+            return null;
+          }
+
+          if (res.status === 401) {
+            await writeWrapper({
+              session: { ...session, accessToken: "", refreshToken: null },
+              needsReauth: true,
+            });
+            return null;
+          }
+
+          if (res.status === 400 || res.status === 403) {
+            const errBody = await res.json().catch(() => null);
+            if (isConfirmedInvalidRefreshPayload(errBody)) {
+              await writeWrapper({
+                session: { ...session, accessToken: "", refreshToken: null },
+                needsReauth: true,
+              });
+            }
+            return null;
+          }
+
+          // Unexpected HTTP statuses do not prove the refresh token is invalid.
           return null;
         }
 
-        const body = (await res.json()) as {
-          accessToken?: string;
-          refreshToken?: string;
-          expiresAt?: string | null;
-          user?: { id?: string; email?: string };
-        };
+        const body = (await res.json().catch(() => null)) as {
+          accessToken?: unknown;
+          refreshToken?: unknown;
+          expiresAt?: unknown;
+          user?: { id?: unknown; email?: unknown };
+        } | null;
 
-        if (!body.accessToken || typeof body.accessToken !== "string") {
-          await writeWrapper({
-            session: { ...session, accessToken: "", refreshToken: null },
-            needsReauth: true,
-          });
+        if (
+          !body ||
+          typeof body !== "object" ||
+          typeof body.accessToken !== "string" ||
+          body.accessToken.trim().length === 0
+        ) {
+          // Malformed or unexpected 200 payload is not proof that the refresh token is invalid.
           return null;
         }
+
+        const rotatedRefreshToken =
+          typeof body.refreshToken === "string" &&
+          body.refreshToken.trim().length > 0
+            ? body.refreshToken.trim()
+            : currentRefreshToken;
 
         const nextSession: CloudAuthSession = {
-          userId: body.user?.id ?? session.userId,
-          email: body.user?.email ?? session.email,
-          accessToken: body.accessToken,
-          refreshToken: body.refreshToken ?? session.refreshToken,
-          expiresAt: body.expiresAt ?? session.expiresAt,
+          userId:
+            typeof body.user?.id === "string" && body.user.id.trim().length > 0
+              ? body.user.id
+              : session.userId,
+          email:
+            typeof body.user?.email === "string"
+              ? body.user.email
+              : session.email,
+          accessToken: body.accessToken.trim(),
+          refreshToken: rotatedRefreshToken,
+          expiresAt:
+            body.expiresAt === null || typeof body.expiresAt === "string"
+              ? body.expiresAt
+              : session.expiresAt,
           apiBaseUrl: session.apiBaseUrl,
           authenticatedAt: new Date(getNowMs()).toISOString(),
         };
@@ -232,14 +318,25 @@ export function createExtensionAuthManager(deps: {
     },
 
     async getValidAccessToken(): Promise<string | null> {
-      const { session } = await readWrapper();
-      if (!session || !session.accessToken.trim()) {
+      const { session, needsReauth } = await readWrapper();
+      if (!session) {
+        return null;
+      }
+      const trimmedAccess = session.accessToken.trim();
+      const hasRefreshToken = Boolean(session.refreshToken?.trim());
+      if (!trimmedAccess) {
+        if (hasRefreshToken && !needsReauth) {
+          return refreshAccessTokenSingleFlight();
+        }
         return null;
       }
       if (isTokenExpired(session)) {
-        return refreshAccessTokenSingleFlight();
+        if (hasRefreshToken && !needsReauth) {
+          return refreshAccessTokenSingleFlight();
+        }
+        return null;
       }
-      return session.accessToken.trim();
+      return trimmedAccess;
     },
 
     refreshAccessToken: refreshAccessTokenSingleFlight,

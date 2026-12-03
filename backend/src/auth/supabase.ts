@@ -6,6 +6,29 @@ import type {
   AuthenticatedUser,
 } from "./types.js";
 
+export type SupabaseAuthFailureClass =
+  | "rate_limited"
+  | "provider_unavailable"
+  | "invalid_or_rejected";
+
+export function classifySupabaseAuthError(error: {
+  name?: string;
+  status?: number;
+  code?: string;
+}): SupabaseAuthFailureClass {
+  if (error.status === 429 || error.code === "over_request_rate_limit") {
+    return "rate_limited";
+  }
+  if (
+    error.name === "AuthRetryableFetchError" ||
+    error.status === 0 ||
+    (typeof error.status === "number" && error.status >= 500)
+  ) {
+    return "provider_unavailable";
+  }
+  return "invalid_or_rejected";
+}
+
 export function createSupabaseAuthVerifier(
   config: SupabaseConfig,
 ): AuthTokenVerifier {
@@ -25,14 +48,15 @@ export function createSupabaseAuthVerifier(
         const { data, error } = await client.auth.getUser(accessToken);
 
         if (error) {
-          const isUpstreamFailure =
-            error.name === "AuthRetryableFetchError" ||
-            error.status === 0 ||
-            (typeof error.status === "number" && error.status >= 500);
-
+          const failureClass = classifySupabaseAuthError(error);
           return {
             ok: false,
-            reason: isUpstreamFailure ? "provider_unavailable" : "invalid_token",
+            reason:
+              failureClass === "rate_limited"
+                ? "rate_limited"
+                : failureClass === "provider_unavailable"
+                  ? "provider_unavailable"
+                  : "invalid_token",
           };
         }
 
@@ -58,10 +82,15 @@ export function createSupabaseAuthVerifier(
         });
 
         if (error) {
-          const isUpstreamFailure =
-            error.name === "AuthRetryableFetchError" ||
-            error.status === 0 ||
-            (typeof error.status === "number" && error.status >= 500);
+          const failureClass = classifySupabaseAuthError(error);
+          if (failureClass === "rate_limited") {
+            return {
+              ok: false as const,
+              reason: "rate_limited" as const,
+              message: "Authentication rate limit reached; please retry shortly",
+            };
+          }
+          const isUpstreamFailure = failureClass === "provider_unavailable";
           return {
             ok: false as const,
             reason: isUpstreamFailure
@@ -115,10 +144,15 @@ export function createSupabaseAuthVerifier(
         });
 
         if (error) {
-          const isUpstreamFailure =
-            error.name === "AuthRetryableFetchError" ||
-            error.status === 0 ||
-            (typeof error.status === "number" && error.status >= 500);
+          const failureClass = classifySupabaseAuthError(error);
+          if (failureClass === "rate_limited") {
+            return {
+              ok: false as const,
+              reason: "rate_limited" as const,
+              message: "Authentication rate limit reached; please retry shortly",
+            };
+          }
+          const isUpstreamFailure = failureClass === "provider_unavailable";
           return {
             ok: false as const,
             reason: isUpstreamFailure
